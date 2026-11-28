@@ -4,6 +4,10 @@ import math
 import re
 
 
+WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DEPARTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
 def text(value, limit=128):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
 
@@ -119,6 +123,11 @@ def exam_event(message, pc_id):
         if message.get("transition") not in ("left", "returned", "closed"):
             raise ValueError("Invalid exam tab transition")
         clean["transition"] = message["transition"]
+    elif kind == "EXAM_TAB_SITE_CHANGED":
+        domain = message.get("domain")
+        if not isinstance(domain, str) or len(domain) > 253 or not WEB_DOMAIN.fullmatch(domain):
+            raise ValueError("Invalid exam tab site domain")
+        clean["domain"] = domain
     elif kind == "EXAM_CAMERA_STATUS":
         if message.get("status") not in ("on", "off", "permission_denied", "unavailable"):
             raise ValueError("Invalid camera status")
@@ -141,6 +150,12 @@ def exam_event(message, pc_id):
         clean["status"] = message["status"]
     else:
         raise ValueError("Unsupported exam event kind")
+    if "departure_id" in message and (kind == "EXAM_TAB_SITE_CHANGED"
+            or (kind == "EXAM_TAB_CHANGED" and clean["transition"] == "left")):
+        departure_id = message["departure_id"]
+        if not isinstance(departure_id, str) or not DEPARTURE_ID.fullmatch(departure_id):
+            raise ValueError("Invalid exam tab departure ID")
+        clean["departure_id"] = departure_id
     return clean
 
 

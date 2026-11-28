@@ -1,11 +1,16 @@
 """Real Tk/Matplotlib checks with synthetic PC measurements; no external server."""
-from datetime import datetime, timezone
+import base64
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import unittest
 import queue
 from types import SimpleNamespace
 from unittest.mock import patch
 import customtkinter as ctk
+from PIL import Image
 
+from admin_gui.exam_events import timestamp
+from admin_gui.exam_video import LatestCameraFrame
 from admin_gui.main import Dashboard
 from tests.test_gui_exam_events import detection, mode
 from tests.test_gui_foreground import transition, foreground_status
@@ -52,6 +57,103 @@ class WeekThreeTests(unittest.TestCase):
             self.assertEqual(d.charts.pc_id, f'PC-0{i}')
         self.assertNotEqual(d.details['gui_received'].get(), '—')
 
+    def test_camera_video_follows_selected_live_exam_and_expires(self):
+        dashboard = self.dashboard
+        dashboard.context, dashboard.token = object(), "synthetic"
+        frames = LatestCameraFrame()
+        buffer = BytesIO()
+        Image.new("RGB", (30, 20), "red").save(buffer, "JPEG")
+        message = dict(type="EXAM_CAMERA_FRAME", version=1, pc_id="PC-01", format="jpeg",
+                       data=base64.b64encode(buffer.getvalue()).decode("ascii"))
+        dashboard.camera_client = SimpleNamespace(select=frames.select, take=frames.take, connected=True,
+                                                  close=lambda: None, worker=SimpleNamespace(is_alive=lambda: False))
+        dashboard.exam_stream_connected = True
+        dashboard.exam_generation = 1
+        exam = mode(True)
+        message["exam_id"] = exam["exam_id"]
+        dashboard.exam_store.snapshot([dict(self.devices[0], exam_mode=exam)])
+        dashboard.exam_store.apply_chrome_event(dict(kind="EXAM_CAMERA_STATUS", pc_id="PC-01",
+            status="on", timestamp=self.now.isoformat()))
+        with patch("admin_gui.exam_window.ProcessClient") as factory:
+            factory.return_value.worker.is_alive.return_value = False
+            dashboard.open_exam()
+        window = dashboard.exam_window
+        window.refresh_video()
+
+        def publish(offset, **fields):
+            changed = dict(message, timestamp=(self.now + timedelta(seconds=offset)).isoformat())
+            changed.update(fields)
+            frames.publish(1, changed, timestamp)
+            window.refresh_video()
+
+        publish(1, pc_id="PC-02")
+        publish(1, exam_id="different")
+        publish(1, data="not valid base64")
+        self.assertIsNone(window.video_photo)
+        publish(1)
+        self.assertIsNotNone(window.video_photo)
+        with patch("admin_gui.exam_window.time.monotonic", return_value=window.video_frame.received + 3):
+            window.refresh_video()
+        self.assertIsNone(window.video_photo)
+        publish(1)
+        self.assertIsNone(window.video_photo)
+        publish(2)
+        self.assertIsNotNone(window.video_photo)
+        dashboard.exam_store.apply_chrome_event(dict(kind="EXAM_CAMERA_STATUS", pc_id="PC-01",
+            status="off", timestamp=(self.now + timedelta(seconds=3)).isoformat()))
+        window.refresh_video()
+        self.assertIsNone(window.video_photo)
+        dashboard.exam_store.apply_chrome_event(dict(kind="EXAM_CAMERA_STATUS", pc_id="PC-01",
+            status="on", timestamp=(self.now + timedelta(seconds=4)).isoformat()))
+        window.refresh_video()
+        publish(2)
+        self.assertIsNone(window.video_photo)
+        publish(5)
+        self.assertIsNotNone(window.video_photo)
+        dashboard.exam_stream_connected = False
+        window.refresh_video()
+        self.assertIsNone(window.video_photo)
+        dashboard.exam_stream_connected = True
+        window.refresh_video()
+        publish(6)
+        dashboard.exam_store.snapshot([dict(self.devices[0], exam_mode=mode(False))])
+        window.refresh_video()
+        self.assertIsNone(window.video_photo)
+
+    def test_live_alert_restore_is_silent_and_recovery_removes_the_open_row(self):
+        dashboard = self.dashboard
+        dashboard.exam_client = SimpleNamespace(
+            alert_supported=True, events=queue.Queue(), connection=queue.Queue(), close=lambda: None,
+            worker=SimpleNamespace(is_alive=lambda: False),
+        )
+        alert = dict(pc_id="PC-01", kind="CPU_HIGH", alert_id="one", state="raised")
+        dashboard.exam_client.connection.put((1, True, "test"))
+        dashboard.exam_client.events.put((1, dict(type="ALERT_SNAPSHOT", alerts=[dict(alert, observation="unknown")])))
+        dashboard.drain_exam_events()
+        self.assertEqual(len(dashboard.alerts.open), 1)
+        self.assertFalse(dashboard.alerts.recent)
+        self.assertEqual(dashboard.alert_unread, 0)
+        dashboard.exam_client.connection.put((1, False, "test disconnect"))
+        dashboard.drain_exam_events()
+        self.assertIn("감시 공백", dashboard.alerts.observation(alert, {}))
+        dashboard.exam_client.connection.put((2, True, "test reconnect"))
+        messages = [dict(type="ALERT_SNAPSHOT", alerts=[dict(alert, observation="unknown")])]
+        for state in ("raised", "resolved", "resolved"):
+            messages.append(dict(alert, type="ALERT_EVENT", state=state, occurred_at=self.now.isoformat()))
+        for message in messages:
+            dashboard.exam_client.events.put((2, message))
+        dashboard.drain_exam_events()
+        self.assertFalse(dashboard.alerts.open)
+        self.assertEqual([row["state"] for row in dashboard.alerts.recent], ["resolved"])
+        self.assertEqual(dashboard.alert_unread, 0)
+        dashboard.exam_client.events.put((2, dict(alert, type="ALERT_EVENT", alert_id="two",
+                                                    occurred_at=self.now.isoformat())))
+        dashboard.drain_exam_events()
+        self.assertEqual(dashboard.alert_unread, 1)
+        dashboard.open_alerts()
+        self.assertEqual(dashboard.alert_unread, 0)
+        self.assertEqual(len(dashboard.alert_window.open_table.get_children()), 1)
+
     def test_monitor_pc_order_is_fixed_across_arrivals_and_reconnects(self):
         d = self.dashboard
         self.refresh(True, [])
@@ -63,6 +165,29 @@ class WeekThreeTests(unittest.TestCase):
         self.refresh(True, self.devices[1:] + self.devices[:1])
         self.assertEqual(d.table.get_children(), ('PC-01', 'PC-02', 'PC-03'))
         self.assertEqual(d.table.selection(), ('PC-02',))
+
+    def test_power_requires_capability_and_does_not_repeat_while_pending(self):
+        dashboard = self.dashboard
+        dashboard.context, dashboard.token = object(), "synthetic"
+        self.devices[0]["power_control_mode"] = "simulate"
+        self.refresh(True, self.devices)
+        self.assertTrue(dashboard.power_button.instate(["disabled"]))
+        dashboard.publish((True, self.devices, True))
+        self.root.after_cancel(dashboard.timer)
+        dashboard.tick()
+        self.assertTrue(dashboard.power_button.instate(["!disabled"]))
+        power_client = SimpleNamespace(submit=lambda request: None, close=lambda: None,
+                                       worker=SimpleNamespace(is_alive=lambda: False))
+        dashboard.power_client = power_client
+        with patch.object(power_client, "submit") as submit, \
+                patch("admin_gui.main.messagebox.askokcancel", return_value=True) as confirm:
+            dashboard.confirm_power("REBOOT_PC")
+            dashboard.confirm_power("REBOOT_PC")
+        submit.assert_called_once()
+        confirm.assert_called_once()
+        self.assertEqual(submit.call_args.args[0]["target_id"], "PC-01")
+        self.assertIn("PC-01", confirm.call_args.args[1])
+        self.assertTrue(dashboard.power_button.instate(["disabled"]))
 
     def test_exam_pc_buttons_route_exact_target_and_ignore_stale_results(self):
         d = self.dashboard
@@ -125,6 +250,29 @@ class WeekThreeTests(unittest.TestCase):
         self.refresh(False, 'synthetic disconnect')
         self.assertTrue(all(button.instate(['disabled']) for button in window.buttons))
 
+    def test_exam_adds_pc_registered_after_opening(self):
+        dashboard = self.dashboard
+        dashboard.context, dashboard.token = object(), 'synthetic'
+        with patch('admin_gui.exam_window.ProcessClient') as factory:
+            client = factory.return_value
+            client.worker.is_alive.return_value = False
+            client.results = queue.Queue()
+            dashboard.open_exam()
+        window = dashboard.exam_window
+        self.assertNotIn('PC-04', window.pc_controls)
+        initial = client.submit.call_args.args[0]
+        client.results.put((initial, dict(ok=True, code='EXAM_STATUS', exam_mode=mode(False))))
+        window.window.after_cancel(window.timer)
+        window.tick()
+
+        fourth = dict(self.devices[0], pc_id='PC-04', pc_name='Laptop')
+        self.refresh(True, [*self.devices, fourth])
+        self.assertIn('PC-04', window.pc_picker['values'])
+        window.inputs[0].set('laptop-trial')
+        window.pc_controls['PC-04']['on'].invoke()
+        request = client.submit.call_args.args[0]
+        self.assertEqual((request['target_id'], request['action']), ('PC-04', 'SET_EXAM_MODE'))
+
     def test_disconnect_hides_current_values_preserves_history_and_disables_controls(self):
         d = self.dashboard
         d.context, d.token = object(), 'synthetic'
@@ -133,7 +281,7 @@ class WeekThreeTests(unittest.TestCase):
         self.refresh(False, 'synthetic disconnect')
         self.assertEqual(d.usage_values['cpu'].get(), '—')
         self.assertTrue(d.process_button.instate(['disabled']))
-        self.assertTrue(all(button.instate(['disabled']) for button in d.preview_buttons))
+        self.assertTrue(d.power_button.instate(['disabled']))
         self.assertIn('이전 측정 기록', d.charts.notice.cget('text'))
         self.assertEqual(len(d.history.samples['PC-01']), 1)
 

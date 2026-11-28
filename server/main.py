@@ -12,10 +12,12 @@ import time
 import sqlite3
 import json
 from uuid import uuid4
-from common.protocol import recv_message, send_message
+from common.protocol import MAX_MESSAGE_BYTES, recv_message, send_message
 from common.security import load_auth, loopback
 from server.audit import AuditStore
 from server.contracts import command_error, command_result, exam_event, rtt_fields, text
+from server.contracts import exam_id
+from server.camera import camera_frame
 
 LOG = logging.getLogger("cloudnet.server")
 POWER_ACTIONS = ("SHUTDOWN_PC", "REBOOT_PC")
@@ -29,6 +31,8 @@ class Session:
         self.notifications = queue.Queue(maxsize=32)
         self.stopped = threading.Event()
         self.writer = None
+        self.camera_writer = None
+        self.camera_frames = queue.Queue(maxsize=1)
         self.executor_id = str(uuid4())
 
     def send(self, message):
@@ -63,6 +67,35 @@ class Session:
             # A stalled administrator must not delay Agent registration or expiry.
             self.close()
 
+    def start_camera(self, allowed):
+        def write():
+            while not self.stopped.is_set():
+                try:
+                    message, queued = self.camera_frames.get(timeout=.2)
+                except queue.Empty:
+                    continue
+                if time.monotonic() - queued > 3 or not allowed(message):
+                    continue
+                try:
+                    self.send(message)
+                except (OSError, ValueError):
+                    self.close()
+        self.camera_writer = threading.Thread(target=write, daemon=True)
+        self.camera_writer.start()
+
+    def notify_camera(self, message):
+        try:
+            self.camera_frames.put_nowait((message, time.monotonic()))
+        except queue.Full:
+            try:
+                self.camera_frames.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.camera_frames.put_nowait((message, time.monotonic()))
+            except queue.Full:
+                pass
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -80,8 +113,13 @@ class MonitoringServer:
         self.sessions = {}
         self.admins = set()
         self.exam_admins = set()
+        self.alert_admins = set()
+        self.camera_admins = {}
+        self.camera_status = {}
+        self.camera_last_frame = {}
         self.connections = {}
         self.pending_commands = {}
+        self.command_sweeper = None
         self.seen_commands = {}
         self.metrics_received_at = {}
         self.exam_states = {}
@@ -150,6 +188,59 @@ class MonitoringServer:
         with self.lock:
             return {"type": "DEVICE_LIST", "devices": [self.device_snapshot(pc_id) for pc_id in self.devices]}
 
+    def alert_snapshot_locked(self):
+        rows = self.audit.open_alerts()
+        if len(rows) > 600:
+            raise ValueError('Too many active alerts for snapshot')
+        now = time.monotonic()
+        result = []
+        for pc_id, kind, alert_id in rows:
+            device = self.devices.get(pc_id, {})
+            field = {'CPU_HIGH': 'cpu_percent', 'RAM_HIGH': 'ram_percent'}.get(kind)
+            received = self.metrics_received_at.get(pc_id)
+            known = (field is None or (device.get('online') and received is not None and now - received <= 6
+                                      and (device.get('metrics') or {}).get(field) is not None))
+            result.append({'pc_id': pc_id, 'kind': kind, 'alert_id': alert_id,
+                           'state': 'raised', 'observation': 'known' if known else 'unknown'})
+        return result
+
+    def alert_event_locked(self, pc_id, event, epoch):
+        if event is None:
+            return
+        message = {'type': 'ALERT_EVENT', 'version': 1, 'pc_id': pc_id, **event,
+                   'occurred_at': datetime.fromtimestamp(epoch, timezone.utc).isoformat()}
+        for admin in self.alert_admins:
+            admin.notify(message)
+
+    def sweep_commands(self):
+        while True:
+            time.sleep(.2)
+            expired = []
+            with self.lock:
+                now = time.monotonic()
+                for command_id, pending in list(self.pending_commands.items()):
+                    if pending['until'] > now:
+                        continue
+                    del self.pending_commands[command_id]
+                    if self.audit is not None:
+                        try:
+                            self.audit.unconfirmed(command_id, 'timeout_unconfirmed')
+                        except sqlite3.Error:
+                            LOG.error('Could not record command timeout')
+                    session = self.connections.get(pending['admin'])
+                    if session is not None:
+                        expired.append((session, {'type': 'COMMAND_RESULT', 'pc_id': pending['target'],
+                                                 'command_id': command_id, 'ok': False, 'code': 'COMMAND_TIMEOUT'}))
+                if not self.pending_commands:
+                    self.command_sweeper = None
+                    done = True
+                else:
+                    done = False
+            for session, result in expired:
+                session.notify(result)
+            if done:
+                return
+
     def handle(self, conn):
         pc_id = None
         session = Session(conn)
@@ -175,6 +266,15 @@ class MonitoringServer:
             exam_supported = self.audit is not None and self.auth is not None and isinstance(conn, ssl.SSLSocket)
             if subscribe_exam and not exam_supported:
                 raise ValueError("Exam subscription requires TLS, authentication and audit storage")
+            subscribe_alerts = message.get('subscribe_alerts', False)
+            if type(subscribe_alerts) is not bool or (subscribe_alerts and (role != 'admin' or not exam_supported)):
+                raise ValueError('Alert subscription requires authenticated TLS admin and audit storage')
+            camera_scope = message.get("subscribe_camera")
+            if camera_scope is not None and (role != 'admin' or not exam_supported or
+                    not isinstance(camera_scope, dict) or set(camera_scope) != {'pc_id', 'exam_id'} or
+                    not text(camera_scope.get('pc_id')) or not exam_id(camera_scope.get('exam_id')) or
+                    camera_scope['pc_id'] not in self.auth['agents']):
+                raise ValueError("Camera subscription requires authorized TLS admin and PC/exam scope")
             if self.auth is not None:
                 candidate_id = message.get("pc_id")
                 expected = (self.auth["admin_token"] if role == "admin" else
@@ -204,13 +304,17 @@ class MonitoringServer:
                     if candidate in self.sessions:
                         raise ValueError("PC ID is already connected")
                     if self.audit is not None:
-                        self.audit.register_device(candidate, message["pc_name"], time.time(), boot_id)
+                        registered_at = time.time()
+                        alert = self.audit.register_device(candidate, message["pc_name"], registered_at, boot_id)
+                        self.alert_event_locked(candidate, alert, registered_at)
                     pc_id = candidate
                     self.sessions[pc_id] = conn
                     self.metrics_received_at.pop(pc_id, None)
                     self.exam_states.pop(pc_id, None)
                     self.event_rates.pop(pc_id, None)
                     self.rtt_received_at.pop(pc_id, None)
+                    self.camera_status.pop(pc_id, None)
+                    self.camera_last_frame.pop(pc_id, None)
                     for state in self.alert_states.get(pc_id, {}).values():
                         state.update(since=None, last=None)
                     self.devices[pc_id] = {"pc_id": pc_id, "pc_name": message["pc_name"],
@@ -225,7 +329,12 @@ class MonitoringServer:
                 response.update(heartbeat_interval=min(5, self.heartbeat_timeout / 3), rtt_v1=True)
             if exam_supported:
                 response.update(exam_events_v1=True, exam_control_v1=True, exam_foreground_v1=True,
-                                exam_chrome_timeline_v1=True, history_v1=True, power_control_v1=True)
+                                exam_chrome_timeline_v1=True, exam_chrome_tab_site_v1=True,
+                                exam_chrome_tab_departure_id_v1=True,
+                                history_v1=True, power_control_v1=True,
+                                exam_camera_stream_v1=True, alert_stream_v1=True)
+            if exam_supported and role == "admin":
+                response["audit_history_v1"] = True
             session.send(response)
             if role == "admin":
                 session.start_notifications()
@@ -235,6 +344,17 @@ class MonitoringServer:
             if role == "admin" and subscribe_exam:
                 with self.lock:
                     self.exam_admins.add(session)
+            if subscribe_alerts:
+                with self.lock:
+                    opened = self.alert_snapshot_locked()
+                    for offset in range(0, max(1, len(opened)), 20):
+                        session.notify({'type': 'ALERT_SNAPSHOT', 'version': 1, 'page': offset // 20,
+                                        'done': offset + 20 >= len(opened), 'alerts': opened[offset:offset + 20]})
+                    self.alert_admins.add(session)
+            if camera_scope is not None:
+                with self.lock:
+                    self.camera_admins[session] = (camera_scope['pc_id'], camera_scope['exam_id'])
+                session.start_camera(lambda frame: self.camera_allowed(session, frame))
             LOG.info("Registered role=%s pc_id=%s", role, pc_id)
             activity[0] = time.monotonic()
             watcher = threading.Thread(target=self.watch_activity,
@@ -252,6 +372,8 @@ class MonitoringServer:
                         self.history_v1(session, message)
                     else:
                         self.history(session, message)
+                elif role == "admin" and message["type"] == "GET_AUDIT_HISTORY":
+                    self.audit_history(session, message, exam_supported)
                 elif role == "admin" and message["type"] == "COMMAND":
                     self.route_command(conn, message)
                 elif role == "agent" and message["type"] == "COMMAND_RESULT":
@@ -264,6 +386,10 @@ class MonitoringServer:
                     session.send({"type": "RTT_PONG", "pc_id": pc_id, "probe_id": message["probe_id"]})
                 elif role == "agent" and message["type"] == "EXAM_EVENT":
                     self.receive_exam_event(pc_id, message)
+                elif role == "agent" and message["type"] == "EXAM_CAMERA_FRAME":
+                    if not exam_supported:
+                        raise ValueError('Camera frames require authenticated TLS')
+                    self.receive_camera_frame(pc_id, message)
                 elif role == "agent" and message["type"] == "HEARTBEAT":
                     if message.get("pc_id") != pc_id:
                         raise ValueError("PC ID must match the registered session")
@@ -288,6 +414,8 @@ class MonitoringServer:
             with self.lock:
                 self.admins.discard(session)
                 self.exam_admins.discard(session)
+                self.alert_admins.discard(session)
+                self.camera_admins.pop(session, None)
                 self.connections.pop(conn, None)
                 # Retain accepted requests until result/expiry even if their GUI
                 # closes: audit and other supervisors still need the outcome.
@@ -298,12 +426,16 @@ class MonitoringServer:
                         del self.sessions[pc_id]
                         self.devices[pc_id]["online"] = False
                         self.exam_states.pop(pc_id, None)
+                        self.camera_status.pop(pc_id, None)
+                        self.camera_last_frame.pop(pc_id, None)
                         self.devices[pc_id]["exam_state_received_at"] = None
                         for state in self.alert_states.get(pc_id, {}).values():
                             state.update(since=None, last=None)
                         if self.audit is not None:
                             try:
-                                self.audit.disconnect_device(pc_id, time.time())
+                                disconnected_at = time.time()
+                                alert = self.audit.disconnect_device(pc_id, disconnected_at)
+                                self.alert_event_locked(pc_id, alert, disconnected_at)
                             except sqlite3.Error:
                                 LOG.error("Could not persist offline event")
                         disconnected = True
@@ -314,6 +446,8 @@ class MonitoringServer:
                 watcher.join(timeout=1)
             if session.writer is not None:
                 session.writer.join(timeout=1)
+            if session.camera_writer is not None:
+                session.camera_writer.join(timeout=1)
 
     def route_command(self, admin, request):
         command_id, target = request.get("command_id"), request.get("target_id")
@@ -327,6 +461,8 @@ class MonitoringServer:
         elif request.get("action") not in ("LIST_PROCESSES", "STOP_PROCESS", "STOP_PROCESSES",
                                            "SET_EXAM_MODE", "GET_EXAM_STATUS", *POWER_ACTIONS):
             error = "UNSUPPORTED_ACTION"
+        elif any(key in request for key in ('shell', 'command', 'cmd', 'args')):
+            error = "INVALID_COMMAND_FIELDS"
         error = error or command_error(request)
         try:
             expires = datetime.fromisoformat(request["expires_at"].replace("Z", "+00:00"))
@@ -339,7 +475,6 @@ class MonitoringServer:
         now = time.monotonic()
         with self.lock:
             self.seen_commands = {key: until for key, until in self.seen_commands.items() if until > now}
-            self.pending_commands = {key: value for key, value in self.pending_commands.items() if value["until"] > now}
             agent = self.sessions.get(target)
             if agent is None:
                 error = error or "TARGET_OFFLINE"
@@ -369,6 +504,9 @@ class MonitoringServer:
                 self.pending_commands[command_id] = {"admin": admin, "target": target, "agent": agent,
                     "until": now + remaining, "pages": None, "received": set(), "action": request["action"],
                     "request": request, "power_accepted": False}
+                if self.command_sweeper is None:
+                    self.command_sweeper = threading.Thread(target=self.sweep_commands, daemon=True)
+                    self.command_sweeper.start()
         if error is not None:
             self.send(admin, {"type": "COMMAND_RESULT", "pc_id": target, "command_id": command_id,
                               "ok": False, "code": error})
@@ -378,6 +516,11 @@ class MonitoringServer:
         except OSError:
             with self.lock:
                 self.pending_commands.pop(command_id, None)
+                if self.audit is not None:
+                    try:
+                        self.audit.unconfirmed(command_id, 'delivery_unconfirmed')
+                    except sqlite3.Error:
+                        LOG.error('Could not record uncertain command delivery')
             self.send(admin, {"type": "COMMAND_RESULT", "pc_id": target, "command_id": command_id,
                               "ok": False, "code": "TARGET_OFFLINE"})
 
@@ -394,7 +537,6 @@ class MonitoringServer:
             if pending["target"] != pc_id or pending["agent"] is not agent:
                 raise ValueError("Command result session mismatch")
             if pending["until"] <= time.monotonic():
-                del self.pending_commands[command_id]
                 return
             command_result(pending["request"], message)
             finished = True
@@ -433,6 +575,8 @@ class MonitoringServer:
             if (pending["action"] in ("SET_EXAM_MODE", "GET_EXAM_STATUS")
                     and message.get("ok") is True and isinstance(message.get("exam_mode"), dict)):
                 self.exam_states[pc_id] = dict(message["exam_mode"])
+                if not message["exam_mode"].get("enabled"):
+                    self.camera_status.pop(pc_id, None)
                 if pc_id in self.devices:
                     self.devices[pc_id]["exam_state_received_at"] = utc_now()
                     mode_changed = True
@@ -464,6 +608,8 @@ class MonitoringServer:
         mode_changed = False
         with self.lock:
             mode = self.exam_states.get(pc_id)
+            if clean['kind'] == 'EXAM_CAMERA_STATUS':
+                self.camera_status[pc_id] = (clean['exam_id'], clean['status'])
             if (clean["kind"] == "MONITOR_STATUS" and mode is not None
                     and mode.get("enabled") and mode.get("exam_id") == clean["exam_id"]):
                 self.exam_states[pc_id] = dict(mode, monitor_status=clean["status"])
@@ -475,6 +621,30 @@ class MonitoringServer:
         if mode_changed:
             self.notify_status(pc_id)
         return True
+
+    def camera_allowed(self, session, frame):
+        with self.lock:
+            pc_id, exam = frame['pc_id'], frame['exam_id']
+            mode = self.exam_states.get(pc_id) or {}
+            return (not session.stopped.is_set() and self.camera_admins.get(session) == (pc_id, exam)
+                    and pc_id in self.sessions and mode.get('enabled') is True and mode.get('exam_id') == exam
+                    and self.camera_status.get(pc_id) == (exam, 'on'))
+
+    def receive_camera_frame(self, pc_id, message):
+        clean = camera_frame(message, pc_id)
+        now = time.monotonic()
+        with self.lock:
+            mode = self.exam_states.get(pc_id) or {}
+            if (not mode.get('enabled') or mode.get('exam_id') != clean['exam_id']
+                    or self.camera_status.get(pc_id) != (clean['exam_id'], 'on')):
+                return
+            if now - self.camera_last_frame.get(pc_id, -1e9) < .45:
+                return
+            self.camera_last_frame[pc_id] = now
+            viewers = tuple(session for session, scope in self.camera_admins.items()
+                            if scope == (pc_id, clean['exam_id']))
+        for viewer in viewers:
+            viewer.notify_camera(clean)
 
     def update_metrics(self, pc_id, message):
         if message.get("pc_id") != pc_id:
@@ -527,7 +697,9 @@ class MonitoringServer:
                                        "state": "resolved", "alert_id": state.pop("alert_id")})
                 state["last"] = now if value is not None else None
             if self.audit is not None:
-                self.audit.metric(pc_id, time.time(), clean, events)
+                received_epoch = self.audit.metric(pc_id, time.time(), clean, events)
+                for event in events:
+                    self.alert_event_locked(pc_id, event, received_epoch)
             self.alert_states[pc_id] = updated
         with self.lock:
             received = utc_now()
@@ -561,6 +733,53 @@ class MonitoringServer:
             session.send({"type": "HISTORY_ERROR", "code": "STORAGE_UNAVAILABLE"})
             return
         session.send({"type": "HISTORY_RESULT", "pc_id": pc_id, "kind": kind, "rows": rows, "truncated": truncated})
+
+    def audit_history(self, session, request, authorized):
+        request_id, pc_id, kind = (request.get(key) for key in ("request_id", "pc_id", "kind"))
+        base = dict(type="AUDIT_HISTORY_RESULT", version=1,
+                    request_id=request_id if text(request_id) else None,
+                    pc_id=pc_id if text(pc_id) else None, kind=kind if kind in ("exam", "power") else None)
+        error = "INVALID_REQUEST"
+        if not authorized:
+            error = "TLS_REQUIRED"
+        elif (type(request.get("version")) is int and request["version"] == 1
+              and all(base[key] is not None for key in ("pc_id", "request_id", "kind"))):
+            try:
+                bounds = [datetime.fromisoformat(request[key].replace("Z", "+00:00"))
+                          for key in ("start_at", "end_at")]
+                if any(bound.tzinfo is None for bound in bounds):
+                    raise ValueError("Timezone required")
+                start, end = (bound.timestamp() for bound in bounds)
+                if not 0 < end - start <= 30 * 86400:
+                    raise ValueError("Invalid interval")
+            except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+                pass
+            else:
+                try:
+                    records = self.audit.audit_history(pc_id, start, end, kind)
+                    error = "HISTORY_TOO_LARGE"
+                    if len(records) <= 2000:
+                        pages, current = [], []
+                        size = overhead = len(json.dumps(dict(base, ok=True, page=2000, done=False, rows=[]),
+                                                         ensure_ascii=False).encode("utf-8"))
+                        for record in records:
+                            row_size = len(json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")) + 2
+                            if overhead + row_size > MAX_MESSAGE_BYTES:
+                                break
+                            if current and (len(current) == 100 or size + row_size > MAX_MESSAGE_BYTES):
+                                pages.append(current)
+                                current, size = [], overhead
+                            current.append(record)
+                            size += row_size
+                        else:
+                            pages.append(current)
+                            for page, rows in enumerate(pages):
+                                session.send(dict(base, ok=True, page=page, done=page == len(pages)-1, rows=rows))
+                            return
+                except (sqlite3.Error, ValueError) as exc:
+                    LOG.error("Audit history read failed: %s", type(exc).__name__)
+                    error = "STORAGE_UNAVAILABLE"
+        session.send(dict(base, ok=False, code=error))
 
     def history_v1(self, session, request):
         request_id, pc_id = request.get("request_id"), request.get("pc_id")

@@ -20,7 +20,10 @@ CHROME_REASONS = {
     "local_store_unavailable": "로컬 이벤트 저장소 확인 불가", "event_buffer_overflow": "이벤트 일부 누락",
 }
 CAMERA_LABELS = {"on": "켜짐", "off": "꺼짐", "permission_denied": "권한 거부", "unavailable": "사용 불가"}
-CHROME_KINDS = ("EXAM_TAB_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS")
+CHROME_KINDS = ("EXAM_TAB_CHANGED", "EXAM_TAB_SITE_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS")
+WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DEPARTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+ALERT_KINDS = ("CPU_HIGH", "RAM_HIGH", "DEVICE_OFFLINE")
 
 
 def timestamp(value):
@@ -30,6 +33,23 @@ def timestamp(value):
     if stamp.tzinfo is None:
         raise ValueError("이벤트 시각에 시간대 필요")
     return stamp.astimezone(timezone.utc)
+
+
+def alert_row(row, snapshot=False):
+    if (not isinstance(row, dict) or row.get("kind") not in ALERT_KINDS
+            or row.get("state") not in (("raised",) if snapshot else ("raised", "resolved"))
+            or any(not isinstance(row.get(key), str) or not row[key].strip() or len(row[key]) > 128
+                   for key in ("pc_id", "alert_id"))):
+        raise ValueError("경고 식별 정보 오류")
+    fields = ("pc_id", "alert_id", "kind", "state")
+    if snapshot:
+        if row.get("observation") not in ("known", "unknown"):
+            raise ValueError("경고 관찰 상태 오류")
+        fields += ("observation",)
+    else:
+        timestamp(row.get("occurred_at"))
+        fields += ("occurred_at",)
+    return {key: row[key] for key in fields}
 
 
 def valid_exam_id(value):
@@ -49,8 +69,12 @@ def process_identity(process):
 
 def event_columns(event):
     kind = event['kind']
+    if kind == 'EXAM_TAB_SITE_CHANGED':
+        return '이동 사이트', event['domain'], '—'
     if kind == 'EXAM_TAB_CHANGED':
-        label = {'left': '시험 탭 이탈', 'returned': '시험 탭 복귀', 'closed': '시험 탭 닫힘'}[event['transition']]
+        if event['transition'] == 'left':
+            return '시험 탭 이탈', '사이트 미확인', '—'
+        label = {'returned': '시험 탭 복귀', 'closed': '시험 탭 닫힘'}[event['transition']]
         duration = event.get('away_seconds')
         return label, f"이탈 {duration:.2f}초" if duration is not None else '—', '—'
     if kind == 'EXAM_CAMERA_STATUS':
@@ -77,6 +101,31 @@ def event_columns(event):
     return (MONITOR_LABELS[event['status']], f"조회 불가 {event['unreadable_count']}개", '—')
 
 
+def timeline_rows(events):
+    """Yield display columns with their source index in the caller's order."""
+    departures, sites = {}, {}
+    for index, event in enumerate(events):
+        departure_id = event.get('departure_id')
+        if departure_id is None:
+            continue
+        key = event['pc_id'], event['exam_id'], departure_id
+        if event['kind'] == 'EXAM_TAB_CHANGED' and event['transition'] == 'left':
+            departures.setdefault(key, index)
+        elif event['kind'] == 'EXAM_TAB_SITE_CHANGED':
+            sites.setdefault(key, index)
+
+    domains, linked_sites = {}, set()
+    for key in departures.keys() & sites.keys():
+        site_index = sites[key]
+        domains[departures[key]] = events[site_index]['domain']
+        linked_sites.add(site_index)
+
+    for index, event in enumerate(events):
+        if index not in linked_sites:
+            label, detail, pid = event_columns(event)
+            yield index, (label, domains.get(index, detail), pid)
+
+
 def exam_event(message):
     if (not isinstance(message, dict) or message.get("type") != "EXAM_EVENT"
             or type(message.get("version")) is not int or message["version"] != 1
@@ -93,6 +142,11 @@ def exam_event(message):
             if message.get('transition') not in ('left', 'returned', 'closed'):
                 raise ValueError('시험 탭 전환 오류')
             fields += ('transition',)
+        elif kind == 'EXAM_TAB_SITE_CHANGED':
+            domain = message.get('domain')
+            if not isinstance(domain, str) or len(domain) > 253 or not WEB_DOMAIN.fullmatch(domain):
+                raise ValueError('이동 사이트 호스트명 오류')
+            fields += ('domain',)
         elif kind == 'EXAM_CAMERA_STATUS':
             if message.get('status') not in tuple(CAMERA_LABELS):
                 raise ValueError('카메라 상태 오류')
@@ -110,6 +164,12 @@ def exam_event(message):
             elif 'dropped_count' in message:
                 raise ValueError('누락 건수 오류')
             fields += ('status', 'reason')
+        if 'departure_id' in message and (kind == 'EXAM_TAB_SITE_CHANGED'
+                or kind == 'EXAM_TAB_CHANGED' and message['transition'] == 'left'):
+            departure_id = message['departure_id']
+            if not isinstance(departure_id, str) or not DEPARTURE_ID.fullmatch(departure_id):
+                raise ValueError('시험 탭 이탈 식별자 오류')
+            fields += ('departure_id',)
         return {field: message[field] for field in fields}
     if kind == "FORBIDDEN_PROCESS_DETECTED":
         process_identity(message.get('process'))
@@ -271,6 +331,8 @@ class ExamStore:
 
     def apply_chrome_event(self, event):
         pc_id, kind = event['pc_id'], event['kind']
+        if kind == 'EXAM_TAB_SITE_CHANGED':
+            return
         state = self.chrome.setdefault(pc_id, {})
         observed = timestamp(event['timestamp'])
         # Delayed records remain in history. They cannot reopen an older observation.
@@ -296,6 +358,7 @@ class ExamStore:
                 state.update(monitoring=True, camera=None, left=None)
         elif kind == 'EXAM_CAMERA_STATUS':
             state['camera'] = event['status']
+            state['camera_observed'] = observed
         elif event['transition'] == 'left':
             if state.get('monitoring'):
                 state['left'] = observed
@@ -312,6 +375,15 @@ class ExamStore:
         if not device.get('online') or not mode or not mode['enabled']:
             return '관찰 중지' if mode and not mode['enabled'] else '미확인'
         return CAMERA_LABELS.get(self.chrome.get(pc_id, {}).get('camera'), '미확인')
+
+    def active_camera(self, pc_id):
+        device = self.devices.get(pc_id, {})
+        mode = exam_mode(device.get("exam_mode"))
+        state = self.chrome.get(pc_id, {})
+        if (device.get("online") and mode and mode["enabled"]
+                and state.get("camera") in (None, "on") and state.get("monitoring") is not False):
+            return mode["exam_id"], device.get("agent_session_id"), state.get("camera_observed")
+        return None
 
     def remove_history(self, event_ids):
         """Remove local display records, retaining dedup and current monitoring state."""
@@ -336,7 +408,7 @@ class ExamStore:
         if not mode:
             return '시험 상태 미확인 · 활성 창 감시 공백'
         if not mode['enabled']:
-            return '시험 모드 꺼짐 · 활성 창 감시 중지'
+            return '시험 감독 꺼짐 · 활성 창 감시 중지'
         if not self.foreground_stream_connected:
             return '이벤트 연결 미확인 · 활성 창 감시 공백'
         event = self.foreground.get(pc_id)
@@ -368,6 +440,7 @@ class ExamEventClient:
         self.server_name = server_name
         self.events = queue.Queue(maxsize=capacity)
         self.connection = queue.Queue(maxsize=1)
+        self.alert_supported = False
         self.stop = threading.Event()
         self.sock = None
         self.generation = 0
@@ -392,12 +465,14 @@ class ExamEventClient:
                     if self.stop.is_set():
                         return
                     send_message(conn, dict(type='REGISTER', role='admin', token=self.token,
-                                            subscribe_exam=True, subscribe_status=True))
+                                            subscribe_exam=True, subscribe_status=True, subscribe_alerts=True))
                     response = recv_message(conn)
                     if response.get('type') != 'REGISTER_RESULT' or response.get('ok') is not True:
                         self.publish_connection(False, '시험 이벤트 인증/구독 거절 · 서버 지원 확인')
                         return
+                    self.alert_supported = response.get("alert_stream_v1") is True
                     self.publish_connection(True, '관리자 연결됨 · 시험 이벤트 수신 대기 (서버 중계 지원 필요, 감시 정상 보증 아님)')
+                    alert_page, opened = 0, []
                     while not self.stop.is_set():
                         send_message(conn, {'type': 'LIST_DEVICES'})
                         deadline = time.monotonic() + 5
@@ -410,6 +485,27 @@ class ExamEventClient:
                             kind = message.get('type')
                             if kind == 'EXAM_EVENT':
                                 message = exam_event(message)
+                            elif kind in ("ALERT_SNAPSHOT", "ALERT_EVENT"):
+                                if (not self.alert_supported or type(message.get("version")) is not int
+                                        or message["version"] != 1):
+                                    raise ValueError("경고 구독 규격 오류")
+                                if kind == "ALERT_SNAPSHOT":
+                                    rows = message.get("alerts")
+                                    if (opened is None or type(message.get("page")) is not int
+                                            or message["page"] != alert_page or alert_page >= 30
+                                            or type(message.get("done")) is not bool or not isinstance(rows, list)
+                                            or len(rows) > 20 or (alert_page == 29 and not message["done"])):
+                                        raise ValueError("경고 목록 페이지 오류")
+                                    opened.extend(alert_row(row, snapshot=True) for row in rows)
+                                    alert_page += 1
+                                    if not message["done"]:
+                                        continue
+                                    message = {"type": kind, "alerts": opened}
+                                    opened = None
+                                else:
+                                    if opened is not None:
+                                        raise ValueError("초기 경고 목록 대기")
+                                    message = {"type": kind, **alert_row(message)}
                             elif kind == 'DEVICE_LIST':
                                 if not isinstance(message.get('devices'), list):
                                     raise ValueError('시험 상태 목록 오류')
