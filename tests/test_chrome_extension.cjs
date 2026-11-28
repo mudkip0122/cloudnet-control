@@ -8,41 +8,94 @@ function event() {
   return { addListener(listener) { this.fire = listener; } };
 }
 
-function extension() {
+function extension({ grant = true } = {}) {
   const messages = [];
   const badge = [];
   const windows = [];
   const removed = [];
+  const tabs = new Map();
+  const lookups = [];
   let tick;
   let now = 0;
   const port = { onMessage: event(), onDisconnect: event(), disconnect() {},
     postMessage(message) { messages.push(JSON.parse(JSON.stringify(message))); } };
   const chrome = {
-    tabs: { onActivated: event(), onRemoved: event(), onDetached: event(), onReplaced: event(),
+    tabs: { onActivated: event(), onUpdated: event(), onRemoved: event(), onDetached: event(), onReplaced: event(),
+      async get(id) { lookups.push(id); return tabs.get(id); },
       async remove(id) { removed.push(id); } },
+    permissions: { async request() { return grant; } },
     action: { onClicked: event(), setBadgeText({ text }) { badge.push(text); }, setTitle() {} },
     runtime: { onConnect: event(), connectNative() { return port; },
       getURL(page) { return `chrome-extension://example/${page}`; } },
     windows: { async create(options) { windows.push(options); return { id: 12 }; } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../chrome_extension/background.js"), "utf8"),
-    { chrome, performance: { now: () => now }, crypto: { randomUUID: () => "test-uuid" },
+    { chrome, URL, performance: { now: () => now }, crypto: { randomUUID: () => "test-uuid" },
       setInterval(callback) { tick = callback; return 1; }, clearInterval() {} });
-  return { chrome, port, messages, badge, windows, removed, tick: (time = now) => { now = time; tick(); } };
+  return { chrome, port, messages, badge, windows, removed, tabs, lookups,
+    tick: (time = now) => { now = time; tick(); } };
 }
 
 const attach = { kind: "attach", wait: true };
+const flush = () => new Promise(setImmediate);
 
-test("records a single leave and return without sending any tab metadata", () => {
-  const { chrome, port, messages, badge } = extension();
+test("keeps the original leave and return flow with an older native host", async () => {
+  const { chrome, port, messages, badge, lookups } = extension();
   chrome.action.onClicked.fire({ id: 1, windowId: 10, url: "https://example.com/", title: "Exam" });
   port.onMessage.fire({ status: "monitoring" });
   for (const [tabId, windowId] of [[4, 99], [2, 10], [3, 10], [1, 10]]) {
     chrome.tabs.onActivated.fire({ tabId, windowId });
   }
+  await flush();
   assert.deepEqual(messages, [attach, { kind: "transition", transition: "left" },
     { kind: "transition", transition: "returned" }]);
   assert.deepEqual(badge, ["…", "ON", "AWAY", "ON"]);
+  assert.deepEqual(lookups, []);
+});
+
+test("reports only the hostname of each newly selected outside tab and waits for loading", async () => {
+  const { chrome, port, messages, tabs, lookups } = extension();
+  chrome.action.onClicked.fire({ id: 1, windowId: 10 });
+  chrome.tabs.onActivated.fire({ tabId: 2, windowId: 10 });
+  await flush();
+  assert.deepEqual(lookups, []);
+  tabs.set(2, { windowId: 10, status: "complete",
+    url: "https://user:secret@WWW.Example.COM:8443/private?q=secret#private", title: "Private" });
+  port.onMessage.fire({ status: "monitoring", tab_site_tracking: true });
+  await flush();
+  tabs.set(3, { windowId: 10, status: "complete", url: "chrome://newtab/" });
+  chrome.tabs.onActivated.fire({ tabId: 3, windowId: 10 });
+  await flush();
+  assert.equal(messages.length, 3);
+  chrome.tabs.onUpdated.fire(3, { status: "complete" },
+    { windowId: 10, status: "complete", url: "https://video.example.org/path" });
+  chrome.tabs.onUpdated.fire(3, { status: "complete" },
+    { windowId: 10, status: "complete", url: "https://another.example.org/next" });
+  chrome.tabs.onActivated.fire({ tabId: 1, windowId: 10 });
+  assert.deepEqual(messages, [attach, { kind: "transition", transition: "left" },
+    { kind: "site", domain: "www.example.com" }, { kind: "site", domain: "video.example.org" },
+    { kind: "transition", transition: "returned" }]);
+});
+
+test("permission denial and stale lookups leave the basic transition events intact", async () => {
+  for (const grant of [true, false]) {
+    const { chrome, port, messages, lookups } = extension({ grant });
+    let resolveTab;
+    chrome.tabs.get = (id) => {
+      lookups.push(id);
+      return new Promise((resolve) => { resolveTab = resolve; });
+    };
+    chrome.action.onClicked.fire({ id: 1, windowId: 10 });
+    port.onMessage.fire({ status: "monitoring", tab_site_tracking: true });
+    await flush();
+    chrome.tabs.onActivated.fire({ tabId: 2, windowId: 10 });
+    chrome.tabs.onActivated.fire({ tabId: 1, windowId: 10 });
+    resolveTab?.({ windowId: 10, status: "complete", url: "https://example.com" });
+    await flush();
+    assert.deepEqual(lookups, grant ? [2] : []);
+    assert.deepEqual(messages, [attach, { kind: "transition", transition: "left" },
+      { kind: "transition", transition: "returned" }]);
+  }
 });
 
 test("replaces tab identity, then reports when the exam tab closes", () => {
