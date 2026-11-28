@@ -18,13 +18,11 @@ echo Exam policy: messengers, other browsers and AI apps need a displayed window
 echo Minimized and tray-only ordinary apps are excluded; remote tools are always checked.
 echo Keep this PC's existing ID, certificate and token. Run in your logged-in desktop.
 ".venv\Scripts\python.exe" -m agent.main --host 13.238.97.144 --port 5000 --pc-id PC-03 --ca-file "%CLOUDNET_CA%" --token-file "%CLOUDNET_TOKEN%" --server-name 32.236.13.91 --live --enable-process-control --power-control execute --allow-remote-exam-control --watch-chrome-tabs --share-exam-camera
-if /i "%~1"=="/background" exit /b %errorlevel%
 echo Agent stopped. Review the messages above.
 pause
 exit /b
 :missing
 echo Missing Python environment, certificate, or this PC's Agent token.
 echo Run this file from the CloudNet project folder with existing credentials.
-if /i "%~1"=="/background" exit /b 1
 pause
 exit /b 1
