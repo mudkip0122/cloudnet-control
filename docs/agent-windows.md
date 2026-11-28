@@ -123,7 +123,21 @@ GUI에 세 행이 나타나는지, 하나를 종료해도 나머지가 유지되
 
 기존 Agent를 Ctrl+C로 종료하고 해당 PC의 전용 실행기를 실행합니다. PC-01과 PC-03은 각자의 `Start PC-01 Process Control.cmd` 또는 `Start PC-03 Process Control.cmd`를, PC-02는 `Start PC-02 Exam Control.cmd`를 사용합니다. 실행 즉시 `--power-control execute`로 시작해 인증된 관리자의 실제 종료·재부팅 요청을 허용합니다. 전원 제어를 지원하는 서버와 관리자 GUI가 필요하며, Agent가 Windows 부팅 ID를 읽을 수 있어야 합니다.
 
-관리자 GUI에서 온라인 상태인 대상 PC를 선택하고 종료 또는 재부팅을 요청합니다. 재부팅 후 Windows에 로그인해 해당 PC의 Agent를 다시 실행하면 GUI에서 새 부팅 ID로 재등록을 확인할 수 있습니다. [전원 제어 결과 코드](b-week4-week5-handoff.md)
+관리자 GUI에서 온라인 상태인 대상 PC를 선택하고 종료 또는 재부팅을 요청합니다. 재부팅 후 Windows에 로그인하면 자동 실행을 등록한 PC는 Agent를 백그라운드에서 시작합니다. 수동 실행을 사용하는 PC는 전용 실행기를 실행하세요. GUI에서 새 부팅 ID로 재등록을 확인할 수 있습니다. [전원 제어 결과 코드](b-week4-week5-handoff.md)
+
+### Windows 로그인 시 Agent 자동 실행
+
+각 PC에서 기존 Agent가 정상적으로 연결되는지 확인한 뒤, 평소 시험에 사용하는 Windows 계정으로 로그인합니다. 저장소 루트의 PowerShell에서 자신의 PC ID에 해당하는 명령 하나를 실행하세요.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\Enable Agent Autostart.ps1' -PcId PC-01
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\Enable Agent Autostart.ps1' -PcId PC-02
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\Enable Agent Autostart.ps1' -PcId PC-03
+```
+
+작업 스케줄러에 `CloudNet Control PC-01 Agent`처럼 PC별 작업이 등록됩니다. 다음 로그인부터 기존 전용 실행기가 해당 PC의 인증서와 토큰으로 Agent를 시작합니다. 같은 PC ID의 Agent가 이미 실행 중이면 시작을 건너뜁니다. 설치 폴더를 옮기면 새 위치에서 등록 명령을 다시 실행하세요. 자동 실행을 끄려면 작업 스케줄러에서 해당 작업을 사용 안 함으로 설정하세요.
+
+이동 사이트를 기록하려면 각 PC의 Chrome에서 시험 탭 확장을 새로고침하고, 시험 탭을 지정할 때 요청하는 탭 접근 권한을 허용하세요. [Chrome 시험 탭 설정](b-chrome-tabs.md)
 
 ## 문제 해결
 
