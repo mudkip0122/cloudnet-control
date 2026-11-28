@@ -34,14 +34,15 @@ def build_sample(root):
     device["exam_mode"] = dict(enabled=True, exam_id="sample-exam", monitor_status="ok",
                                forbidden_processes=["notepad.exe"], poll_interval=1)
     dashboard.exam_store.snapshot(devices)
+    departure_id = "b8cb9b27-44de-4919-b4ec-b0a5cd7df253"
     events = [
         ("EXAM_TAB_MONITOR_STATUS", dict(status="monitoring", reason="extension_connected")),
         ("EXAM_CAMERA_STATUS", dict(status="on")),
-        ("EXAM_TAB_CHANGED", dict(transition="left")),
-        ("EXAM_TAB_SITE_CHANGED", dict(domain="google.com")),
+        ("EXAM_TAB_CHANGED", dict(transition="left", departure_id=departure_id)),
+        ("EXAM_TAB_SITE_CHANGED", dict(domain="google.com", departure_id=departure_id)),
         ("EXAM_TAB_SITE_CHANGED", dict(domain="youtube.com")),
         ("EXAM_TAB_CHANGED", dict(transition="returned")),
-        ("EXAM_TAB_CHANGED", dict(transition="left")),
+        ("EXAM_TAB_CHANGED", dict(transition="left", departure_id="be4c0d40-ca03-4d56-81bf-d37c01cb0a45")),
         ("EXAM_TAB_MONITOR_STATUS", dict(status="unavailable", reason="extension_disconnected")),
         ("EXAM_TAB_MONITOR_STATUS", dict(status="monitoring", reason="extension_connected")),
         ("EXAM_TAB_CHANGED", dict(transition="closed")),

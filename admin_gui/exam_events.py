@@ -22,6 +22,7 @@ CHROME_REASONS = {
 CAMERA_LABELS = {"on": "켜짐", "off": "꺼짐", "permission_denied": "권한 거부", "unavailable": "사용 불가"}
 CHROME_KINDS = ("EXAM_TAB_CHANGED", "EXAM_TAB_SITE_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS")
 WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DEPARTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ALERT_KINDS = ("CPU_HIGH", "RAM_HIGH", "DEVICE_OFFLINE")
 
 
@@ -100,6 +101,31 @@ def event_columns(event):
     return (MONITOR_LABELS[event['status']], f"조회 불가 {event['unreadable_count']}개", '—')
 
 
+def timeline_rows(events):
+    """Yield display columns with their source index in the caller's order."""
+    departures, sites = {}, {}
+    for index, event in enumerate(events):
+        departure_id = event.get('departure_id')
+        if departure_id is None:
+            continue
+        key = event['pc_id'], event['exam_id'], departure_id
+        if event['kind'] == 'EXAM_TAB_CHANGED' and event['transition'] == 'left':
+            departures.setdefault(key, index)
+        elif event['kind'] == 'EXAM_TAB_SITE_CHANGED':
+            sites.setdefault(key, index)
+
+    domains, linked_sites = {}, set()
+    for key in departures.keys() & sites.keys():
+        site_index = sites[key]
+        domains[departures[key]] = events[site_index]['domain']
+        linked_sites.add(site_index)
+
+    for index, event in enumerate(events):
+        if index not in linked_sites:
+            label, detail, pid = event_columns(event)
+            yield index, (label, domains.get(index, detail), pid)
+
+
 def exam_event(message):
     if (not isinstance(message, dict) or message.get("type") != "EXAM_EVENT"
             or type(message.get("version")) is not int or message["version"] != 1
@@ -138,6 +164,12 @@ def exam_event(message):
             elif 'dropped_count' in message:
                 raise ValueError('누락 건수 오류')
             fields += ('status', 'reason')
+        if 'departure_id' in message and (kind == 'EXAM_TAB_SITE_CHANGED'
+                or kind == 'EXAM_TAB_CHANGED' and message['transition'] == 'left'):
+            departure_id = message['departure_id']
+            if not isinstance(departure_id, str) or not DEPARTURE_ID.fullmatch(departure_id):
+                raise ValueError('시험 탭 이탈 식별자 오류')
+            fields += ('departure_id',)
         return {field: message[field] for field in fields}
     if kind == "FORBIDDEN_PROCESS_DETECTED":
         process_identity(message.get('process'))

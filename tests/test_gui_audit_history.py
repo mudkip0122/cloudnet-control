@@ -53,10 +53,14 @@ class AuditHistoryClientTests(unittest.TestCase):
     def test_exam_history_renders_site_records_separately_from_departures(self):
         request = dict(self.request, kind="exam")
         base = dict(type="EXAM_EVENT", version=1, pc_id="PC-03", exam_id="trial-1", timestamp=self.stamp)
+        departure_id = "b8cb9b27-44de-4919-b4ec-b0a5cd7df253"
         events = [
-            dict(base, event_id="left", kind="EXAM_TAB_CHANGED", transition="left"),
-            dict(base, event_id="google", kind="EXAM_TAB_SITE_CHANGED", domain="google.com"),
+            dict(base, event_id="left", kind="EXAM_TAB_CHANGED", transition="left", departure_id=departure_id),
+            dict(base, event_id="google", kind="EXAM_TAB_SITE_CHANGED", domain="google.com", departure_id=departure_id),
             dict(base, event_id="youtube", kind="EXAM_TAB_SITE_CHANGED", domain="youtube.com"),
+            dict(base, event_id="other-exam", exam_id="trial-2", kind="EXAM_TAB_SITE_CHANGED",
+                 domain="docs.example.com", departure_id=departure_id),
+            dict(base, event_id="legacy-left", kind="EXAM_TAB_CHANGED", transition="left"),
         ]
         reply = dict(self.result, kind="exam", page=0, done=True,
                      rows=[dict(event=event, received_at=self.stamp) for event in events])
@@ -70,8 +74,8 @@ class AuditHistoryClientTests(unittest.TestCase):
             history.kind = "exam"
             history.render_audit(records)
             details = [history.exam.item(item, "values")[3:5] for item in history.exam.get_children()]
-            self.assertEqual(details, [("이동 사이트", "youtube.com"), ("이동 사이트", "google.com"),
-                                       ("시험 탭 이탈", "사이트 미확인")])
+            self.assertEqual(details, [("시험 탭 이탈", "사이트 미확인"), ("이동 사이트", "docs.example.com"),
+                                       ("이동 사이트", "youtube.com"), ("시험 탭 이탈", "google.com")])
         finally:
             history.close()
             root.destroy()

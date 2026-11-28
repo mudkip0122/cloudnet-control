@@ -9,7 +9,7 @@ from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
 
 from admin_gui.process_control import ProcessClient, command_request
-from admin_gui.exam_events import MONITOR_LABELS, exam_mode, event_columns, timestamp
+from admin_gui.exam_events import MONITOR_LABELS, exam_mode, timeline_rows, timestamp
 from admin_gui.presentation import device_view
 from admin_gui.theme import header, window
 
@@ -282,8 +282,9 @@ class ExamWindow:
         position = self.history_table.yview()[0]
         for item in self.history_table.get_children():
             self.history_table.delete(item)
-        for event in sorted(reversed(store.history), key=lambda row: timestamp(row['timestamp']), reverse=True):
-            kind, name, pid = event_columns(event)
+        events = sorted(reversed(store.history), key=lambda row: timestamp(row['timestamp']), reverse=True)
+        for index, (kind, name, pid) in timeline_rows(events):
+            event = events[index]
             tag = ('warning' if event['kind'] == 'FORBIDDEN_PROCESS_DETECTED' or event.get('transition') == 'left'
                    else 'returned' if event.get('transition') == 'returned'
                    else 'gap' if event.get('status') in ('partial', 'unavailable') else '')

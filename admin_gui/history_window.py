@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from admin_gui.charts import FIELDS, LiveCharts
-from admin_gui.exam_events import event_columns
+from admin_gui.exam_events import timeline_rows
 from admin_gui.history_query import (
     ALERT_LABELS, LOCAL_TIME_FORMAT, history_request, query_audit_history, query_history, sample_history,
 )
@@ -250,9 +250,10 @@ class HistoryWindow:
     def render_audit(self, rows):
         self.status.set(f"감사 기록 {len(rows)}건" if rows else "조회 결과 없음")
         if self.kind == "exam":
-            for row in reversed(rows):
-                event = row["event"]
-                kind, detail, pid = event_columns(event)
+            rows = list(reversed(rows))
+            events = [row["event"] for row in rows]
+            for index, (kind, detail, pid) in timeline_rows(events):
+                row, event = rows[index], events[index]
                 self.insert_row(self.exam, (event["timestamp"], row["received_at"].isoformat(),
                                             event["exam_id"], kind, detail, pid))
         else:

@@ -119,8 +119,15 @@ def sample_checks():
             assert rows[0][2] == "시험 탭 닫힘"
             assert any(row[2:4] == ("탭 감시 공백", "Chrome 확장 단절") for row in rows)
             assert any(row[2:4] == ("시험 탭 복귀", "이탈 9.00초") for row in rows)
-            assert [row[3] for row in rows if row[2] == "이동 사이트"] == ["youtube.com", "google.com"]
-            assert [row[3] for row in rows if row[2] == "시험 탭 이탈"] == ["사이트 미확인"] * 2
+            assert [row[3] for row in rows if row[2] == "이동 사이트"] == ["youtube.com"]
+            assert [row[3] for row in rows if row[2] == "시험 탭 이탈"] == ["사이트 미확인", "google.com"]
+            left = next(event for event in dashboard.exam_store.history if event["event_id"] == "sample-event-6")
+            site = dict(left, event_id="delayed-site", kind="EXAM_TAB_SITE_CHANGED", domain="docs.example.com")
+            site.pop("transition")
+            dashboard.exam_store.accept(site)
+            window.refresh_history()
+            assert window.history_table.item(left["event_id"], "values")[3] == "docs.example.com"
+            assert not window.history_table.exists("delayed-site")
             dashboard.open_history()
             history = dashboard.history_window
             deadline = time.monotonic() + 3
