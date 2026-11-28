@@ -7,6 +7,9 @@ from server.contracts import exam_event
 from tests.test_server_exam_stream import ExamStreamTests
 
 
+DEPARTURE_ID = "b8cb9b27-44de-4919-b4ec-b0a5cd7df253"
+
+
 class ChromeTimelineTests(ExamStreamTests):
     def test_site_event_validation(self):
         event = self.event() | {"kind": "EXAM_TAB_SITE_CHANGED", "domain": "xn--bcher-kva.example"}
@@ -20,18 +23,40 @@ class ChromeTimelineTests(ExamStreamTests):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 exam_event(event | fields, "PC-01")
 
+    def test_departure_id_is_optional_and_requires_lowercase_uuid_v4(self):
+        for fields in (
+            {"kind": "EXAM_TAB_CHANGED", "transition": "left"},
+            {"kind": "EXAM_TAB_SITE_CHANGED", "domain": "example.com"},
+        ):
+            event = self.event(**fields)
+            self.assertNotIn("departure_id", exam_event(event, "PC-01"))
+            self.assertEqual(exam_event(event | {"departure_id": DEPARTURE_ID}, "PC-01")["departure_id"],
+                             DEPARTURE_ID)
+            for invalid in (None, 123, "", DEPARTURE_ID.upper(), DEPARTURE_ID.replace("-4919-", "-1919-"),
+                            DEPARTURE_ID.replace("-b4ec-", "-74ec-"), DEPARTURE_ID + "\n"):
+                with self.subTest(kind=event["kind"], invalid=invalid), self.assertRaises(ValueError):
+                    exam_event(event | {"departure_id": invalid}, "PC-01")
+        for transition in ("returned", "closed"):
+            event = self.event(kind="EXAM_TAB_CHANGED", transition=transition, departure_id=DEPARTURE_ID)
+            self.assertNotIn("departure_id", exam_event(event, "PC-01"))
+
     def test_site_event_tls_relay_and_audit_history(self):
         agent, registered = self.connect("agent")
         self.assertIs(registered["exam_chrome_tab_site_v1"], True)
+        self.assertIs(registered["exam_chrome_tab_departure_id_v1"], True)
         subscriber, registered = self.connect(subscribe_exam=True)
         self.assertIs(registered["exam_chrome_tab_site_v1"], True)
+        self.assertIs(registered["exam_chrome_tab_departure_id_v1"], True)
         send_message(subscriber, {"type": "LIST_DEVICES"})
         self.assertEqual(recv_message(subscriber)["type"], "DEVICE_LIST")
 
         now = datetime.now(timezone.utc)
-        event = dict(type="EXAM_EVENT", version=1, pc_id="PC-01", exam_id="exam-1",
-                     event_id="site-1", timestamp=now.isoformat(),
-                     kind="EXAM_TAB_SITE_CHANGED", domain="docs.example.com")
+        base = dict(type="EXAM_EVENT", version=1, pc_id="PC-01", exam_id="exam-1",
+                    timestamp=now.isoformat(), departure_id=DEPARTURE_ID)
+        left = dict(base, event_id="left-1", kind="EXAM_TAB_CHANGED", transition="left")
+        event = dict(base, event_id="site-1", kind="EXAM_TAB_SITE_CHANGED", domain="docs.example.com")
+        send_message(agent, left)
+        self.assertEqual(recv_message(subscriber), left)
         send_message(agent, event | {"url": "https://docs.example.com/ignored", "title": "Ignored"})
         self.assertEqual(recv_message(subscriber), event)
         send_message(agent, event | {"domain": "duplicate.example"})
@@ -44,7 +69,8 @@ class ChromeTimelineTests(ExamStreamTests):
         reply = recv_message(subscriber)
         self.assertEqual(reply["type"], "AUDIT_HISTORY_RESULT")
         self.assertTrue(reply["done"])
-        self.assertEqual([row["event"] for row in reply["rows"]], [event])
+        saved = [row["event"] for row in reply["rows"]]
+        self.assertCountEqual(saved, [left, event])
 
     def test_chrome_events_are_durable_deduplicated_and_relayed(self):
         agent, registered = self.connect('agent')

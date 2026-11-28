@@ -5,6 +5,7 @@ import re
 
 
 WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DEPARTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def text(value, limit=128):
@@ -149,6 +150,12 @@ def exam_event(message, pc_id):
         clean["status"] = message["status"]
     else:
         raise ValueError("Unsupported exam event kind")
+    if "departure_id" in message and (kind == "EXAM_TAB_SITE_CHANGED"
+            or (kind == "EXAM_TAB_CHANGED" and clean["transition"] == "left")):
+        departure_id = message["departure_id"]
+        if not isinstance(departure_id, str) or not DEPARTURE_ID.fullmatch(departure_id):
+            raise ValueError("Invalid exam tab departure ID")
+        clean["departure_id"] = departure_id
     return clean
 
 
