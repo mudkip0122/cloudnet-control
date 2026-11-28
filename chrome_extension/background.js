@@ -47,7 +47,7 @@ async function openCamera(current) {
   try {
     // Use a regular Chrome window so its camera permission prompt is visible.
     await chrome.windows.create({ url: current.cameraUrl, type: "normal",
-      width: 410, height: 460, focused: true });
+      width: 615, height: 690, focused: true });
   } catch {
     reportCamera(current, "unavailable");
   }
