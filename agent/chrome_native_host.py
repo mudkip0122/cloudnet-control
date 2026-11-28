@@ -9,7 +9,7 @@ import sys
 import time
 from uuid import uuid4
 
-from agent.chrome_tabs import CAMERA_STATES, DEFAULT_DB, TRANSITIONS, TabStore, valid_domain
+from agent.chrome_tabs import CAMERA_STATES, DEFAULT_DB, TRANSITIONS, TabStore, valid_departure_id, valid_domain
 from agent.exam_camera import MAX_BASE64_BYTES, forward_frame, jpeg_bytes
 
 NAME = "com.cloudnet_control.exam_tabs"
@@ -41,6 +41,7 @@ def write_status(target, status, *, share_camera=False, tab_site_tracking=False)
         response["share_camera"] = True
     if tab_site_tracking:
         response["tab_site_tracking"] = True
+        response["tab_departure_tracking"] = True
     body = json.dumps(response).encode("utf-8")
     target.write(struct.pack("=I", len(body)) + body)
     target.flush()
@@ -51,6 +52,7 @@ def serve(source, target, store=None):
     host = uuid4().hex
     session = None
     away = False
+    pending_departure_id = None
     camera_port = None
     camera_on = False
     next_frame = 0
@@ -58,6 +60,7 @@ def serve(source, target, store=None):
         while (request := read_message(source, MAX_BASE64_BYTES + MAX_MESSAGE)) is not None:
             kind = request.get("kind")
             transition = request.get("transition")
+            departure_id = request.get("departure_id")
             wait_for_exam = request.keys() == {"kind", "wait"} and request.get("wait") is True
             if kind == "attach" and session is None and (request.keys() == {"kind"} or wait_for_exam):
                 status, session = store.attach(host)
@@ -84,16 +87,22 @@ def serve(source, target, store=None):
                         except OSError:
                             pass  # A skipped frame must not interrupt the tab monitor.
             elif (kind == "transition" and session is not None and transition in TRANSITIONS
-                  and request.keys() == {"kind", "transition"}):
-                status = store.report(session, host, transition)
+                  and (request.keys() == {"kind", "transition"}
+                       or (transition == "left" and valid_departure_id(departure_id)
+                           and request.keys() == {"kind", "transition", "departure_id"}))):
+                status = store.report(session, host, transition, departure_id=departure_id)
                 away = status == "monitoring" and transition == "left"
+                pending_departure_id = departure_id if away else None
                 if transition == "closed" and status == "monitoring":
                     status = "tab_closed"
                     store.detach(session, host)
                     session = None
-            elif (kind == "site" and session is not None and away and request.keys() == {"kind", "domain"}
-                  and valid_domain(request["domain"])):
-                status = store.report(session, host, "site", domain=request["domain"])
+            elif (kind == "site" and session is not None and away and valid_domain(request.get("domain"))
+                  and (request.keys() == {"kind", "domain"}
+                       or (pending_departure_id is not None and departure_id == pending_departure_id
+                           and request.keys() == {"kind", "domain", "departure_id"}))):
+                status = store.report(session, host, "site", domain=request["domain"], departure_id=departure_id)
+                pending_departure_id = None
             else:
                 status = "invalid_message"
             if kind == "attach" and status == "monitoring" and camera_port is None:

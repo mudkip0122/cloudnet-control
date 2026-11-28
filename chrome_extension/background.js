@@ -103,7 +103,7 @@ chrome.action.onClicked.addListener((tab) => {
   const current = { port, tabId: tab.id, windowId: tab.windowId, activeId: tab.id,
     trusted: false, away: false, closing: false, timer: null, lastReply: performance.now(), armedAt: performance.now(),
     cameraState: "starting", cameraUrl: null, cameraPort: null, cameraTabId: null,
-    siteTracking: false, tabsPermission: false, pendingSite: null };
+    siteTracking: false, departureTracking: false, tabsPermission: false, pendingSite: null };
   watch = current;
   display("…", "Agent 연결 중");
   void chrome.permissions.request({ permissions: ["tabs"] }).then((granted) => {
@@ -115,7 +115,7 @@ chrome.action.onClicked.addListener((tab) => {
     const error = chrome.runtime.lastError;
     stop(current, "ERR", error ? "Agent 연결 실패 · Native Messaging 등록 확인" : "Agent 연결 종료");
   });
-  port.onMessage.addListener(({ status, share_camera, tab_site_tracking }) => {
+  port.onMessage.addListener(({ status, share_camera, tab_site_tracking, tab_departure_tracking }) => {
     if (watch !== current) return;
     current.lastReply = performance.now();
     if (status === "waiting_for_exam" && !current.trusted) {
@@ -135,6 +135,7 @@ chrome.action.onClicked.addListener((tab) => {
     current.trusted = true;
     current.shareCamera = share_camera === true;
     current.siteTracking = tab_site_tracking === true;
+    current.departureTracking = current.siteTracking && tab_departure_tracking === true;
     displayMonitoring(current);
     activate(current, current.activeId, true);
     if (watch === current) void openCamera(current);
@@ -170,7 +171,9 @@ async function readActiveSite(current, pending, updatedTab) {
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
     const domain = url.hostname.toLowerCase().replace(/\.$/, "");
     if (domain.length > 253 || !webDomain.test(domain)) return;
-    send(current, { kind: "site", domain });
+    const message = { kind: "site", domain };
+    if (pending.departureId) message.departure_id = pending.departureId;
+    send(current, message);
   } catch {
     // A tab can close while its address is being read.
   }
@@ -181,11 +184,14 @@ function activate(current, tabId, starting = false) {
   current.activeId = tabId;
   if (!current.trusted || current.closing || (!changed && !starting)) return;
   const away = tabId !== current.tabId;
-  current.pendingSite = away ? { tabId } : null;
+  const departureId = away && !current.away && current.departureTracking ? crypto.randomUUID() : undefined;
+  current.pendingSite = away ? { tabId, departureId } : null;
   if (current.away !== away) {
     current.away = away;
     displayMonitoring(current);
-    send(current, { kind: "transition", transition: away ? "left" : "returned" });
+    const message = { kind: "transition", transition: away ? "left" : "returned" };
+    if (departureId) message.departure_id = departureId;
+    send(current, message);
   }
   void readActiveSite(current, current.pendingSite);
 }
@@ -223,7 +229,7 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (watch.tabId === removedTabId) watch.tabId = addedTabId;
   if (watch.activeId === removedTabId) watch.activeId = addedTabId;
   if (watch.pendingSite?.tabId === removedTabId) {
-    watch.pendingSite = { tabId: addedTabId };
+    watch.pendingSite = { ...watch.pendingSite, tabId: addedTabId };
     void readActiveSite(watch, watch.pendingSite);
   }
 });

@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
@@ -30,7 +31,7 @@ function extension({ grant = true } = {}) {
     windows: { async create(options) { windows.push(options); return { id: 12 }; } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../chrome_extension/background.js"), "utf8"),
-    { chrome, URL, performance: { now: () => now }, crypto: { randomUUID: () => "test-uuid" },
+    { chrome, URL, performance: { now: () => now }, crypto: { randomUUID },
       setInterval(callback) { tick = callback; return 1; }, clearInterval() {} });
   return { chrome, port, messages, badge, windows, removed, tabs, lookups,
     tick: (time = now) => { now = time; tick(); } };
@@ -96,6 +97,44 @@ test("permission denial and stale lookups leave the basic transition events inta
     assert.deepEqual(messages, [attach, { kind: "transition", transition: "left" },
       { kind: "transition", transition: "returned" }]);
   }
+});
+
+test("links the first tab's delayed domain without linking a later tab or stale result", async () => {
+  const { chrome, port, messages, tabs } = extension();
+  chrome.action.onClicked.fire({ id: 1, windowId: 10 });
+  port.onMessage.fire({ status: "monitoring", tab_site_tracking: true, tab_departure_tracking: true });
+  await flush();
+
+  const loadingTab = { windowId: 10, status: "loading", url: "https://first.example.com" };
+  const laterTab = { windowId: 10, status: "complete", url: "https://later.example.com" };
+  tabs.set(2, loadingTab);
+  tabs.set(3, laterTab);
+  chrome.tabs.onActivated.fire({ tabId: 2, windowId: 10 });
+  const firstDeparture = messages.at(-1).departure_id;
+  await flush();
+  chrome.tabs.onReplaced.fire(4, 2);
+  chrome.tabs.onUpdated.fire(4, { status: "complete" }, { ...loadingTab, status: "complete" });
+  chrome.tabs.onActivated.fire({ tabId: 3, windowId: 10 });
+  await flush();
+  chrome.tabs.onActivated.fire({ tabId: 1, windowId: 10 });
+  chrome.tabs.onActivated.fire({ tabId: 2, windowId: 10 });
+  const secondDeparture = messages.at(-1).departure_id;
+  chrome.tabs.onActivated.fire({ tabId: 3, windowId: 10 });
+  chrome.tabs.onUpdated.fire(2, { status: "complete" }, { ...loadingTab, status: "complete" });
+  await flush();
+
+  assert.match(firstDeparture, /^[0-9a-f-]{36}$/);
+  assert.match(secondDeparture, /^[0-9a-f-]{36}$/);
+  assert.notEqual(firstDeparture, secondDeparture);
+  assert.deepEqual(messages, [
+    attach,
+    { kind: "transition", transition: "left", departure_id: firstDeparture },
+    { kind: "site", domain: "first.example.com", departure_id: firstDeparture },
+    { kind: "site", domain: "later.example.com" },
+    { kind: "transition", transition: "returned" },
+    { kind: "transition", transition: "left", departure_id: secondDeparture },
+    { kind: "site", domain: "later.example.com" },
+  ]);
 });
 
 test("replaces tab identity, then reports when the exam tab closes", () => {

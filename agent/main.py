@@ -84,6 +84,8 @@ def register(conn, args):
                                             and isinstance(conn, ssl.SSLSocket))
     args.session_chrome_tab_site_enabled = (args.session_chrome_timeline_enabled
                                             and response.get("exam_chrome_tab_site_v1") is True)
+    args.session_chrome_tab_departure_id_enabled = (args.session_chrome_tab_site_enabled
+                                                   and response.get("exam_chrome_tab_departure_id_v1") is True)
     args.session_camera_enabled = (getattr(args, "share_exam_camera", False)
                                    and response.get("exam_camera_stream_v1") is True
                                    and bool(getattr(args, "token", None))
@@ -114,6 +116,7 @@ def stream(conn, args):
                    if getattr(args, "watch_chrome_tabs", False) else None)
     chrome_timeline = getattr(args, "session_chrome_timeline_enabled", False)
     chrome_tab_site = getattr(args, "session_chrome_tab_site_enabled", False)
+    link_departures = getattr(args, "session_chrome_tab_departure_id_enabled", False)
     exam_commands.foreground_enabled = getattr(args, "session_foreground_enabled", False)
     initial_monitor = (ExamMonitor(args.pc_id, args.exam_id, args.forbid_process, args.exam_poll_interval,
                                   foreground_enabled=exam_commands.foreground_enabled)
@@ -205,7 +208,8 @@ def stream(conn, args):
                     with exam_commands.lock:
                         chrome_tabs.poll(exam_commands.monitor, send if chrome_timeline else None,
                                          send_camera=send if share_camera else None,
-                                         send_site=send if chrome_tab_site else None)
+                                         send_site=send if chrome_tab_site else None,
+                                         link_departures=link_departures)
                         exam_commands.poll(send)
                 if failed.wait(.1):
                     return
