@@ -329,7 +329,8 @@ class MonitoringServer:
                 response.update(heartbeat_interval=min(5, self.heartbeat_timeout / 3), rtt_v1=True)
             if exam_supported:
                 response.update(exam_events_v1=True, exam_control_v1=True, exam_foreground_v1=True,
-                                exam_chrome_timeline_v1=True, history_v1=True, power_control_v1=True,
+                                exam_chrome_timeline_v1=True, exam_chrome_tab_site_v1=True,
+                                history_v1=True, power_control_v1=True,
                                 exam_camera_stream_v1=True, alert_stream_v1=True)
             if exam_supported and role == "admin":
                 response["audit_history_v1"] = True
