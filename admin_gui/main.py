@@ -146,7 +146,7 @@ class Dashboard:
         self.history_button.pack(side="left")
         self.process_button = ttk.Button(toolbar, text="프로세스 목록", command=self.open_processes, state="disabled")
         self.process_button.pack(side="left", padx=8)
-        self.exam_button = ttk.Button(toolbar, text="시험 모드", command=self.open_exam, state="disabled")
+        self.exam_button = ttk.Button(toolbar, text="시험 감독", command=self.open_exam, state="disabled")
         self.exam_button.pack(side="left")
         self.power_button = ttk.Menubutton(toolbar, text="전원 제어", state="disabled")
         self.power_button.pack(side="right")
@@ -515,10 +515,10 @@ class Dashboard:
         existing = self.power_operations.get(pc_id)
         if existing and existing.busy:
             return
-        mode = "모의 실행" if target[0] == "simulate" else "실제 실행"
-        if not messagebox.askokcancel("PC 전원 작업 확인",
-                f"대상 PC  {device['pc_name']} ({pc_id})\n작업  {POWER_ACTIONS[action]}\n모드  {mode}",
-                parent=self.root):
+        confirmation = f"대상 PC  {device['pc_name']} ({pc_id})\n작업  {POWER_ACTIONS[action]}"
+        if target[0] == "simulate":
+            confirmation += "\n모드  모의 실행"
+        if not messagebox.askokcancel("PC 전원 작업 확인", confirmation, parent=self.root):
             return
         if self.closed:
             return

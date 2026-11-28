@@ -20,7 +20,8 @@ CHROME_REASONS = {
     "local_store_unavailable": "로컬 이벤트 저장소 확인 불가", "event_buffer_overflow": "이벤트 일부 누락",
 }
 CAMERA_LABELS = {"on": "켜짐", "off": "꺼짐", "permission_denied": "권한 거부", "unavailable": "사용 불가"}
-CHROME_KINDS = ("EXAM_TAB_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS")
+CHROME_KINDS = ("EXAM_TAB_CHANGED", "EXAM_TAB_SITE_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS")
+WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
 ALERT_KINDS = ("CPU_HIGH", "RAM_HIGH", "DEVICE_OFFLINE")
 
 
@@ -67,8 +68,12 @@ def process_identity(process):
 
 def event_columns(event):
     kind = event['kind']
+    if kind == 'EXAM_TAB_SITE_CHANGED':
+        return '이동 사이트', event['domain'], '—'
     if kind == 'EXAM_TAB_CHANGED':
-        label = {'left': '시험 탭 이탈', 'returned': '시험 탭 복귀', 'closed': '시험 탭 닫힘'}[event['transition']]
+        if event['transition'] == 'left':
+            return '시험 탭 이탈', '사이트 미확인', '—'
+        label = {'returned': '시험 탭 복귀', 'closed': '시험 탭 닫힘'}[event['transition']]
         duration = event.get('away_seconds')
         return label, f"이탈 {duration:.2f}초" if duration is not None else '—', '—'
     if kind == 'EXAM_CAMERA_STATUS':
@@ -111,6 +116,11 @@ def exam_event(message):
             if message.get('transition') not in ('left', 'returned', 'closed'):
                 raise ValueError('시험 탭 전환 오류')
             fields += ('transition',)
+        elif kind == 'EXAM_TAB_SITE_CHANGED':
+            domain = message.get('domain')
+            if not isinstance(domain, str) or len(domain) > 253 or not WEB_DOMAIN.fullmatch(domain):
+                raise ValueError('이동 사이트 호스트명 오류')
+            fields += ('domain',)
         elif kind == 'EXAM_CAMERA_STATUS':
             if message.get('status') not in tuple(CAMERA_LABELS):
                 raise ValueError('카메라 상태 오류')
@@ -289,6 +299,8 @@ class ExamStore:
 
     def apply_chrome_event(self, event):
         pc_id, kind = event['pc_id'], event['kind']
+        if kind == 'EXAM_TAB_SITE_CHANGED':
+            return
         state = self.chrome.setdefault(pc_id, {})
         observed = timestamp(event['timestamp'])
         # Delayed records remain in history. They cannot reopen an older observation.
@@ -364,7 +376,7 @@ class ExamStore:
         if not mode:
             return '시험 상태 미확인 · 활성 창 감시 공백'
         if not mode['enabled']:
-            return '시험 모드 꺼짐 · 활성 창 감시 중지'
+            return '시험 감독 꺼짐 · 활성 창 감시 중지'
         if not self.foreground_stream_connected:
             return '이벤트 연결 미확인 · 활성 창 감시 공백'
         event = self.foreground.get(pc_id)
