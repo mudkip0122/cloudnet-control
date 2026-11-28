@@ -35,7 +35,7 @@ GUI 확인:
 .\.venv\Scripts\python.exe -m admin_gui.main
 ```
 
-Agent가 등록되고 2초마다 CPU·RAM·네트워크 값이 전송됩니다. 네트워크는 첫 샘플에서 결측, 다음 샘플부터 Mbps로 표시합니다. 종료는 Ctrl+C입니다. 원격 종료·재부팅을 실행하는 코드는 아직 없습니다.
+Agent가 등록되고 2초마다 CPU·RAM·네트워크 값이 전송됩니다. 네트워크는 첫 샘플에서 결측, 다음 샘플부터 Mbps로 표시합니다. 종료는 Ctrl+C입니다. 이 실행에서는 원격 전원 제어가 꺼져 있습니다.
 
 ## 설정
 
@@ -56,6 +56,7 @@ Agent가 등록되고 2초마다 CPU·RAM·네트워크 값이 전송됩니다. 
 | `--log-file` | 저장소의 `runtime/logs/agent.log` |
 | `--live` | 지속 수집·전송. 생략하면 등록 확인 후 종료 |
 | `--enable-process-control` | TLS·토큰·live 모드에서 프로세스 목록·종료 명령 활성화. 기본 비활성 |
+| `--power-control` | 기본 `off`. TLS·토큰·live 모드에서 `simulate`는 모의 응답을, `execute`는 실제 Windows 종료·재부팅을 허용 |
 | `--protect-process NAME.exe` | 추가 보호할 프로세스 이름. 여러 번 지정 가능 |
 | `--heartbeat-interval` | 기본 0(기존 서버 호환). 지원 서버에서 5로 지정하면 5초마다 전송. 등록 응답의 `heartbeat_interval` 값이 우선 |
 
@@ -118,9 +119,15 @@ Agent가 등록되고 2초마다 CPU·RAM·네트워크 값이 전송됩니다. 
 
 GUI에 세 행이 나타나는지, 하나를 종료해도 나머지가 유지되는지 확인합니다. 모두 같은 PC의 실제 측정값이므로 실제 PC 3대의 성능·연결 검증을 대신하지 않습니다. 같은 로그 파일로 여러 프로세스를 실행하지 마세요.
 
+## PC-01·02·03 원격 종료·재부팅
+
+기존 Agent를 Ctrl+C로 종료하고 해당 PC의 전용 실행기를 실행합니다. PC-01과 PC-03은 각자의 `Start PC-01 Process Control.cmd` 또는 `Start PC-03 Process Control.cmd`를, PC-02는 `Start PC-02 Exam Control.cmd`를 사용합니다. 실행 즉시 `--power-control execute`로 시작해 인증된 관리자의 실제 종료·재부팅 요청을 허용합니다. 전원 제어를 지원하는 서버와 관리자 GUI가 필요하며, Agent가 Windows 부팅 ID를 읽을 수 있어야 합니다.
+
+관리자 GUI에서 온라인 상태인 대상 PC를 선택하고 종료 또는 재부팅을 요청합니다. 재부팅 후 Windows에 로그인해 해당 PC의 Agent를 다시 실행하면 GUI에서 새 부팅 ID로 재등록을 확인할 수 있습니다. [전원 제어 결과 코드](b-week4-week5-handoff.md)
+
 ## 문제 해결
 
-프로세스 목록 조회·보호 종료는 [프로세스 제어 안내](process-control.md)를 참조하세요. PC 종료·재부팅과 프로그램 시작 기능은 아직 없습니다.
+프로세스 목록 조회·보호 종료는 [프로세스 제어 안내](process-control.md)를 참조하세요.
 
 | 증상 | 확인할 것 |
 |---|---|
@@ -148,7 +155,7 @@ GUI에 세 행이 나타나는지, 하나를 종료해도 나머지가 유지되
 
 B가 인계할 것: [측정 규격](metrics-spec.md), 재접속 결과, Agent 실행 명령, null 처리와 PC ID 유지 방법. 테스트용 PC ID 예시 외 실제 PC ID·호스트 이름이 든 로그는 공유 전에 검토합니다.
 
-A에게 받을 것: EC2 주소·포트, 신뢰할 CA·서버 이름, PC ID에 매핑한 토큰, 등록 응답 규격, Heartbeat 지원 확인. TLS·토큰 인증과 선택적 Heartbeat 전송, 선택적 프로세스 조회·보호 종료 명령은 구현되어 있습니다. PC 종료·재부팅·Windows 부팅 자동 실행은 아직 없습니다. `smoke_tls`는 OpenSSL(PATH 또는 Git for Windows)을 사용해 임시 인증서를 생성하고 TLS 등록·토큰 거절·Heartbeat/ACK·실제 측정값·연결 복구 후 재인증을 확인합니다.
+A에게 받을 것: EC2 주소·포트, 신뢰할 CA·서버 이름, PC ID에 매핑한 토큰, 등록 응답 규격, Heartbeat 지원 확인. TLS·토큰 인증과 선택적 Heartbeat 전송, 선택적 프로세스 조회·보호 종료, PC 종료·재부팅 명령을 지원합니다. Windows 부팅 후에는 Agent를 다시 실행합니다. `smoke_tls`는 OpenSSL(PATH 또는 Git for Windows)을 사용해 임시 인증서를 생성하고 TLS 등록·토큰 거절·Heartbeat/ACK·실제 측정값·연결 복구 후 재인증을 확인합니다.
 
 ## 2주차 Heartbeat와 인계
 

@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import re
 import sqlite3
 import time
 from uuid import uuid4
@@ -15,6 +16,11 @@ LEASE_SECONDS = 8
 MAX_EVENTS = 128
 TRANSITIONS = ("left", "returned", "closed")
 CAMERA_STATES = ("on", "permission_denied", "unavailable", "off")
+WEB_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def valid_domain(value):
+    return isinstance(value, str) and len(value) <= 253 and WEB_DOMAIN.fullmatch(value) is not None
 
 
 class TabStore:
@@ -29,7 +35,9 @@ class TabStore:
                 slot INTEGER PRIMARY KEY CHECK(slot = 1), session TEXT NOT NULL,
                 agent_until REAL NOT NULL, host TEXT, host_until REAL, dropped INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS tab_events (
-                id INTEGER PRIMARY KEY, transition TEXT NOT NULL, observed REAL NOT NULL)""")
+                id INTEGER PRIMARY KEY, transition TEXT NOT NULL, observed REAL NOT NULL, domain TEXT)""")
+            if "domain" not in {column[1] for column in db.execute("PRAGMA table_info(tab_events)")}:
+                db.execute("ALTER TABLE tab_events ADD COLUMN domain TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS camera_route (
                 session TEXT PRIMARY KEY, port INTEGER NOT NULL)""")
             yield db
@@ -60,7 +68,7 @@ class TabStore:
             if host_until is not None and not attached:
                 db.execute("UPDATE tab_session SET host = NULL, host_until = NULL")
                 self.record(db, "monitor_detached", host_until)
-            events = db.execute("SELECT transition, observed FROM tab_events ORDER BY id").fetchall()
+            events = db.execute("SELECT transition, observed, domain FROM tab_events ORDER BY id").fetchall()
             dropped, = db.execute("SELECT dropped FROM tab_session").fetchone()
             db.execute("DELETE FROM tab_events")
             db.execute("UPDATE tab_session SET agent_until = ?, dropped = 0", (now + LEASE_SECONDS,))
@@ -99,7 +107,7 @@ class TabStore:
             db.execute("UPDATE tab_session SET host = ?, host_until = ?", (host, now + LEASE_SECONDS))
             return "monitoring", session
 
-    def report(self, session, host, transition=None):
+    def report(self, session, host, transition=None, *, domain=None):
         with self.transaction() as db:
             now = time.time()
             active = db.execute("""UPDATE tab_session SET host_until = ? WHERE session = ? AND host = ?
@@ -108,16 +116,17 @@ class TabStore:
             if not active:
                 return "exam_off"
             if transition is not None:
-                self.record(db, transition, now)
+                self.record(db, transition, now, domain=domain)
             return "monitoring"
 
     @staticmethod
-    def record(db, transition, observed):
+    def record(db, transition, observed, *, domain=None):
         count, = db.execute("SELECT COUNT(*) FROM tab_events").fetchone()
         if count >= MAX_EVENTS:
             db.execute("UPDATE tab_session SET dropped = dropped + 1")
         else:
-            db.execute("INSERT INTO tab_events (transition, observed) VALUES (?, ?)", (transition, observed))
+            db.execute("INSERT INTO tab_events (transition, observed, domain) VALUES (?, ?, ?)",
+                       (transition, observed, domain))
 
     def detach(self, session, host):
         with self.transaction() as db:
@@ -141,7 +150,7 @@ class ChromeTabMonitor:
         self.camera_frames = None
         self.camera_on = False
 
-    def poll(self, exam, send=None, *, send_camera=None):
+    def poll(self, exam, send=None, *, send_camera=None, send_site=None):
         if exam is not self.exam:
             self.stop()
             self.exam = exam
@@ -161,7 +170,7 @@ class ChromeTabMonitor:
         disconnected = False
         if self.status is None and not events:
             self.set_status("unavailable", "awaiting_extension", send)
-        for transition, observed in events:
+        for transition, observed, domain in events:
             if transition == "monitor_attached":
                 self.set_status("monitoring", "extension_connected", send, observed=observed)
             elif transition == "monitor_detached":
@@ -178,6 +187,10 @@ class ChromeTabMonitor:
                 LOG.info("Chrome exam tab %s: pc=%s exam=%s observed_epoch=%.3f",
                          transition, self.pc_id, exam.exam_id, observed)
                 self.emit(send, "EXAM_TAB_CHANGED", observed, transition=transition)
+            elif transition == "site" and valid_domain(domain):
+                LOG.info("Chrome exam tab site: pc=%s exam=%s domain=%s observed_epoch=%.3f",
+                         self.pc_id, exam.exam_id, domain, observed)
+                self.emit(send_site, "EXAM_TAB_SITE_CHANGED", observed, domain=domain)
         if dropped:
             self.camera_on = False
             LOG.warning("Chrome tab events dropped: pc=%s exam=%s count=%s", self.pc_id, exam.exam_id, dropped)

@@ -8,6 +8,7 @@ const cameraLabels = {
 };
 const replyTimeout = 7000;
 const armingTimeout = 10 * 60 * 1000;
+const webDomain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 let watch = null;
 
 function display(text, title) {
@@ -47,7 +48,7 @@ async function openCamera(current) {
   try {
     // Use a regular Chrome window so its camera permission prompt is visible.
     await chrome.windows.create({ url: current.cameraUrl, type: "normal",
-      width: 410, height: 460, focused: true });
+      width: 615, height: 690, focused: true });
   } catch {
     reportCamera(current, "unavailable");
   }
@@ -101,15 +102,20 @@ chrome.action.onClicked.addListener((tab) => {
   const port = chrome.runtime.connectNative(nativeHost);
   const current = { port, tabId: tab.id, windowId: tab.windowId, activeId: tab.id,
     trusted: false, away: false, closing: false, timer: null, lastReply: performance.now(), armedAt: performance.now(),
-    cameraState: "starting", cameraUrl: null, cameraPort: null, cameraTabId: null };
+    cameraState: "starting", cameraUrl: null, cameraPort: null, cameraTabId: null,
+    siteTracking: false, tabsPermission: false, pendingSite: null };
   watch = current;
   display("…", "Agent 연결 중");
+  void chrome.permissions.request({ permissions: ["tabs"] }).then((granted) => {
+    current.tabsPermission = granted;
+    if (granted) void readActiveSite(current, current.pendingSite);
+  }).catch(() => {});
 
   port.onDisconnect.addListener(() => {
     const error = chrome.runtime.lastError;
     stop(current, "ERR", error ? "Agent 연결 실패 · Native Messaging 등록 확인" : "Agent 연결 종료");
   });
-  port.onMessage.addListener(({ status, share_camera }) => {
+  port.onMessage.addListener(({ status, share_camera, tab_site_tracking }) => {
     if (watch !== current) return;
     current.lastReply = performance.now();
     if (status === "waiting_for_exam" && !current.trusted) {
@@ -128,8 +134,9 @@ chrome.action.onClicked.addListener((tab) => {
     if (current.trusted) return;
     current.trusted = true;
     current.shareCamera = share_camera === true;
+    current.siteTracking = tab_site_tracking === true;
     displayMonitoring(current);
-    activate(current, current.activeId);
+    activate(current, current.activeId, true);
     if (watch === current) void openCamera(current);
   });
   const attach = { kind: "attach", wait: true };
@@ -146,17 +153,52 @@ chrome.action.onClicked.addListener((tab) => {
   send(current, attach);
 });
 
-function activate(current, tabId) {
+function canReadSite(current, pending) {
+  return !!(pending && watch === current && !current.closing && current.trusted
+    && current.siteTracking && current.tabsPermission && current.pendingSite === pending);
+}
+
+async function readActiveSite(current, pending, updatedTab) {
+  if (!canReadSite(current, pending)) return;
+  try {
+    const tab = updatedTab || await chrome.tabs.get(pending.tabId);
+    if (!canReadSite(current, pending) || tab.windowId !== current.windowId
+        || tab.status !== "complete" || !tab.url) return;
+    const url = new URL(tab.url);
+    if (url.protocol === "chrome:" && ["newtab", "new-tab-page"].includes(url.hostname)) return;
+    current.pendingSite = null;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    const domain = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (domain.length > 253 || !webDomain.test(domain)) return;
+    send(current, { kind: "site", domain });
+  } catch {
+    // A tab can close while its address is being read.
+  }
+}
+
+function activate(current, tabId, starting = false) {
+  const changed = current.activeId !== tabId;
   current.activeId = tabId;
+  if (!current.trusted || current.closing || (!changed && !starting)) return;
   const away = tabId !== current.tabId;
-  if (!current.trusted || current.closing || current.away === away) return;
-  current.away = away;
-  displayMonitoring(current);
-  send(current, { kind: "transition", transition: away ? "left" : "returned" });
+  current.pendingSite = away ? { tabId } : null;
+  if (current.away !== away) {
+    current.away = away;
+    displayMonitoring(current);
+    send(current, { kind: "transition", transition: away ? "left" : "returned" });
+  }
+  void readActiveSite(current, current.pendingSite);
 }
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   if (watch && windowId === watch.windowId) activate(watch, tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  const pending = watch?.pendingSite;
+  if (pending?.tabId === tabId && change.status === "complete") {
+    void readActiveSite(watch, pending, tab);
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -180,4 +222,8 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (!watch) return;
   if (watch.tabId === removedTabId) watch.tabId = addedTabId;
   if (watch.activeId === removedTabId) watch.activeId = addedTabId;
+  if (watch.pendingSite?.tabId === removedTabId) {
+    watch.pendingSite = { tabId: addedTabId };
+    void readActiveSite(watch, watch.pendingSite);
+  }
 });

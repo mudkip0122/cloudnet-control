@@ -2,9 +2,11 @@ from io import BytesIO
 from argparse import Namespace
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
 import socket
+import sqlite3
 import ssl
 import struct
 import tempfile
@@ -52,11 +54,11 @@ class ChromeTabTests(unittest.TestCase):
         attached, dropped, events = self.store.poll("exam-session")
         self.assertFalse(attached)
         self.assertEqual(dropped, 0)
-        self.assertEqual([kind for kind, _ in events],
+        self.assertEqual([kind for kind, _, _ in events],
                          ["monitor_attached", "left", "returned", "closed", "monitor_detached"])
         self.assertEqual(self.send(attach, {"kind": "transition", "transition": "left", "url": "example"}),
                          ["monitoring", "invalid_message"])
-        self.assertEqual([kind for kind, _ in self.store.poll("exam-session")[2]],
+        self.assertEqual([kind for kind, _, _ in self.store.poll("exam-session")[2]],
                          ["monitor_attached", "monitor_detached"])
 
     def test_binding_is_exclusive_and_old_exam_cannot_report_to_new_exam(self):
@@ -78,7 +80,7 @@ class ChromeTabTests(unittest.TestCase):
         self.assertEqual(self.send(waiting, waiting, {"kind": "camera", "state": "on"},
                                    {"kind": "camera", "state": "off", "frame": "unexpected"}),
                          ["monitoring", "monitoring", "monitoring", "invalid_message"])
-        self.assertEqual([kind for kind, _ in self.store.poll("session")[2]],
+        self.assertEqual([kind for kind, _, _ in self.store.poll("session")[2]],
                          ["monitor_attached", "camera_on", "monitor_detached"])
 
     def test_expired_host_is_reported_as_unavailable_and_can_be_rebound(self):
@@ -88,7 +90,7 @@ class ChromeTabTests(unittest.TestCase):
         with patch("agent.chrome_tabs.time.time", return_value=106):
             self.store.poll("session")
         with patch("agent.chrome_tabs.time.time", return_value=109):
-            self.assertEqual(self.store.poll("session"), (False, 0, [("monitor_detached", 108)]))
+            self.assertEqual(self.store.poll("session"), (False, 0, [("monitor_detached", 108, None)]))
             self.assertEqual(self.store.report("session", "host-one", "left"), "exam_off")
             self.assertEqual(self.store.attach("host-two"), ("monitoring", "session"))
 
@@ -102,6 +104,51 @@ class ChromeTabTests(unittest.TestCase):
         self.assertEqual(dropped, 1)
         self.assertEqual(len(events), MAX_EVENTS)
         self.assertEqual(self.store.poll("session"), (True, 0, []))
+
+    def test_site_messages_are_scoped_to_an_away_tab_and_reject_non_domains(self):
+        self.store.start("session")
+        attach = {"kind": "attach"}
+        left = {"kind": "transition", "transition": "left"}
+        returned = {"kind": "transition", "transition": "returned"}
+        site = {"kind": "site", "domain": "www.example.com"}
+        self.assertEqual(self.send(attach, site), ["monitoring", "invalid_message"])
+        self.assertEqual(self.send(attach, left, site, returned, site),
+                         ["monitoring", "monitoring", "monitoring", "monitoring", "invalid_message"])
+        for domain in ("https://example.com", "example.com?q=private", "192.168.0.1",
+                       "example.com\n", ["example.com"]):
+            self.assertEqual(self.send(attach, left, site | {"domain": domain}),
+                             ["monitoring", "monitoring", "invalid_message"])
+        events = self.store.poll("session")[2]
+        self.assertEqual([domain for kind, _, domain in events if kind == "site"], ["www.example.com"])
+
+    def test_site_queue_migrates_existing_db_and_keeps_legacy_events(self):
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("CREATE TABLE tab_events (id INTEGER PRIMARY KEY, transition TEXT NOT NULL, observed REAL NOT NULL)")
+            db.execute("INSERT INTO tab_events (transition, observed) VALUES ('left', 10)")
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT transition, observed, domain FROM tab_events").fetchall(),
+                             [("left", 10, None)])
+
+    def test_monitor_logs_sites_locally_and_forwards_them_only_with_a_site_sender(self):
+        exam = ExamMonitor("PC-02", "timeline")
+        monitor = ChromeTabMonitor(exam.pc_id, self.store)
+        self.addCleanup(monitor.stop)
+        legacy, sites = [], []
+        left = {"kind": "transition", "transition": "left"}
+        attach = {"kind": "attach"}
+        with self.assertLogs("cloudnet.agent", level="INFO") as logs:
+            monitor.poll(exam, legacy.append)
+            self.send(attach, left, {"kind": "site", "domain": "first.example.com"})
+            monitor.next_poll = 0
+            monitor.poll(exam, legacy.append)
+            self.send(attach, left, {"kind": "site", "domain": "second.example.com"})
+            monitor.next_poll = 0
+            monitor.poll(exam, legacy.append, send_site=sites.append)
+        self.assertIn("domain=first.example.com", "\n".join(logs.output))
+        self.assertNotIn("EXAM_TAB_SITE_CHANGED", [event["kind"] for event in legacy])
+        self.assertEqual(len(sites), 1)
+        self.assertEqual((sites[0]["kind"], sites[0]["domain"], sites[0]["pc_id"], sites[0]["exam_id"]),
+                         ("EXAM_TAB_SITE_CHANGED", "second.example.com", "PC-02", "timeline"))
 
     def test_agent_logs_and_releases_state_when_exam_ends(self):
         monitor = ChromeTabMonitor("PC-02", self.store)
@@ -227,24 +274,35 @@ class ChromeTabTests(unittest.TestCase):
         args = Namespace(pc_id="PC-02", pc_name="Test", host="localhost", port=5000, token="test")
         connection = Mock(spec=ssl.SSLSocket)
         accepted = {"type": "REGISTER_RESULT", "ok": True, "pc_id": args.pc_id, "exam_events_v1": True}
-        capability = accepted | {"exam_chrome_timeline_v1": True}
+        capability = accepted | {"exam_chrome_timeline_v1": True, "exam_chrome_tab_site_v1": True}
         with patch("agent.main.send_message"), patch("agent.main.recv_message", side_effect=[
-                capability, accepted, capability | {"exam_events_v1": False}, capability, capability]):
+                capability, accepted, capability | {"exam_events_v1": False}, capability, capability,
+                capability | {"exam_chrome_tab_site_v1": False}]):
             register(connection, args)
             self.assertTrue(args.session_chrome_timeline_enabled)
+            self.assertTrue(args.session_chrome_tab_site_enabled)
             register(connection, args)
             self.assertFalse(args.session_chrome_timeline_enabled)
+            self.assertFalse(args.session_chrome_tab_site_enabled)
             register(connection, args)
             self.assertFalse(args.session_chrome_timeline_enabled)
+            self.assertFalse(args.session_chrome_tab_site_enabled)
             register(Mock(), args)
             self.assertFalse(args.session_chrome_timeline_enabled)
+            self.assertFalse(args.session_chrome_tab_site_enabled)
             args.token = None
             register(connection, args)
             self.assertFalse(args.session_chrome_timeline_enabled)
+            self.assertFalse(args.session_chrome_tab_site_enabled)
+            args.token = "test"
+            register(connection, args)
+            self.assertTrue(args.session_chrome_timeline_enabled)
+            self.assertFalse(args.session_chrome_tab_site_enabled)
 
     def test_stream_sends_negotiated_timeline_messages_over_the_agent_socket(self):
         args = Namespace(pc_id="PC-02", exam_mode=True, exam_id="timeline", forbid_process=["notepad.exe"],
-                         exam_poll_interval=60, watch_chrome_tabs=True, session_chrome_timeline_enabled=True)
+                         exam_poll_interval=60, watch_chrome_tabs=True, session_chrome_timeline_enabled=True,
+                         session_chrome_tab_site_enabled=True)
         monitor = ChromeTabMonitor(args.pc_id, self.store)
         client, peer = socket.socketpair()
         peer.settimeout(4)
@@ -261,11 +319,14 @@ class ChromeTabTests(unittest.TestCase):
             try:
                 self.assertEqual(recv_message(peer)["reason"], "awaiting_extension")
                 self.assertEqual(self.send({"kind": "attach"}, {"kind": "transition", "transition": "left"},
+                                           {"kind": "site", "domain": "www.example.com"},
                                            {"kind": "camera", "state": "on"}),
-                                 ["monitoring", "monitoring", "monitoring"])
-                events = [recv_message(peer) for _ in range(4)]
+                                 ["monitoring", "monitoring", "monitoring", "monitoring"])
+                events = [recv_message(peer) for _ in range(5)]
                 self.assertEqual([event["kind"] for event in events], ["EXAM_TAB_MONITOR_STATUS",
-                                 "EXAM_TAB_CHANGED", "EXAM_CAMERA_STATUS", "EXAM_TAB_MONITOR_STATUS"])
+                                 "EXAM_TAB_CHANGED", "EXAM_TAB_SITE_CHANGED", "EXAM_CAMERA_STATUS",
+                                 "EXAM_TAB_MONITOR_STATUS"])
+                self.assertEqual(events[2]["domain"], "www.example.com")
                 self.assertEqual(events[-1]["status"], "unavailable")
             finally:
                 finished.set()

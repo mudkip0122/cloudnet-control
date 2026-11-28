@@ -9,7 +9,7 @@ import sys
 import time
 from uuid import uuid4
 
-from agent.chrome_tabs import CAMERA_STATES, DEFAULT_DB, TRANSITIONS, TabStore
+from agent.chrome_tabs import CAMERA_STATES, DEFAULT_DB, TRANSITIONS, TabStore, valid_domain
 from agent.exam_camera import MAX_BASE64_BYTES, forward_frame, jpeg_bytes
 
 NAME = "com.cloudnet_control.exam_tabs"
@@ -35,10 +35,12 @@ def read_message(source, limit=MAX_MESSAGE):
     return request
 
 
-def write_status(target, status, share_camera=False):
+def write_status(target, status, *, share_camera=False, tab_site_tracking=False):
     response = {"status": status}
     if share_camera:
         response["share_camera"] = True
+    if tab_site_tracking:
+        response["tab_site_tracking"] = True
     body = json.dumps(response).encode("utf-8")
     target.write(struct.pack("=I", len(body)) + body)
     target.flush()
@@ -48,6 +50,7 @@ def serve(source, target, store=None):
     store = store or TabStore()
     host = uuid4().hex
     session = None
+    away = False
     camera_port = None
     camera_on = False
     next_frame = 0
@@ -83,15 +86,21 @@ def serve(source, target, store=None):
             elif (kind == "transition" and session is not None and transition in TRANSITIONS
                   and request.keys() == {"kind", "transition"}):
                 status = store.report(session, host, transition)
+                away = status == "monitoring" and transition == "left"
                 if transition == "closed" and status == "monitoring":
                     status = "tab_closed"
                     store.detach(session, host)
                     session = None
+            elif (kind == "site" and session is not None and away and request.keys() == {"kind", "domain"}
+                  and valid_domain(request["domain"])):
+                status = store.report(session, host, "site", domain=request["domain"])
             else:
                 status = "invalid_message"
             if kind == "attach" and status == "monitoring" and camera_port is None:
                 camera_port = store.camera_port(session, host)
-            write_status(target, status, kind == "attach" and camera_port is not None)
+            attached = kind == "attach" and status == "monitoring"
+            write_status(target, status, share_camera=attached and camera_port is not None,
+                         tab_site_tracking=attached)
             if status not in ("monitoring", "waiting_for_exam"):
                 return
     except (OSError, sqlite3.Error, ValueError):
