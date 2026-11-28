@@ -60,6 +60,28 @@ def verify(required=()):
                 raise RuntimeError("Administrator authentication failed")
             if not all(registered.get(key) is True for key in required):
                 raise RuntimeError("Required server capabilities missing")
+            if "audit_history_v1" in required:
+                end = datetime.now(timezone.utc)
+                counts = {}
+                for kind in ("exam", "power"):
+                    request_id = "deployment-audit-" + kind
+                    send_message(conn, dict(type="GET_AUDIT_HISTORY", version=1, request_id=request_id,
+                        pc_id="PC-02", kind=kind, start_at=(end - timedelta(days=1)).isoformat(), end_at=end.isoformat()))
+                    count = 0
+                    for page in range(2000):
+                        result = recv_message(conn)
+                        if (result.get("type") != "AUDIT_HISTORY_RESULT" or result.get("ok") is not True
+                                or result.get("request_id") != request_id or result.get("pc_id") != "PC-02"
+                                or result.get("kind") != kind or result.get("page") != page
+                                or not isinstance(result.get("rows"), list)):
+                            raise RuntimeError("Audit history read check failed: " + kind)
+                        count += len(result["rows"])
+                        if result.get("done") is True:
+                            break
+                    else:
+                        raise RuntimeError("Audit history did not finish")
+                    counts[kind] = count
+                print(json.dumps(dict(audit_history_v1=True, pc_id="PC-02", audit_rows=counts)), flush=True)
             if 'history_v1' in required:
                 end = datetime.now(timezone.utc)
                 send_message(conn, dict(type="GET_HISTORY", version=1, request_id="deployment-check",
@@ -179,7 +201,8 @@ def deploy(revision):
             (backup_dir / "protected-files-unchanged.txt").write_text("true\n")
             print(json.dumps(dict(deployed=revision, backup=str(backup_dir), protected_files_unchanged=True,
                                   active=run(["systemctl", "is-active", UNIT]).stdout.strip())))
-            verify(('exam_events_v1', 'exam_chrome_timeline_v1', 'history_v1', 'power_control_v1', 'exam_camera_stream_v1'))
+            verify(('exam_events_v1', 'exam_chrome_timeline_v1', 'history_v1', 'power_control_v1', 'exam_camera_stream_v1',
+                    'audit_history_v1'))
         except BaseException:
             run(["sudo", "-n", "systemctl", "stop", UNIT], check=False)
             with tarfile.open(backup) as bundle:

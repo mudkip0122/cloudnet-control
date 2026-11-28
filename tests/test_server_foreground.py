@@ -143,6 +143,8 @@ class ForegroundTlsTests(unittest.TestCase):
                     store.snapshot(message["devices"])
                 elif message["type"] == "STATUS_UPDATE":
                     store.status_update(message["device"])
+                elif message["type"] == "ALERT_SNAPSHOT":
+                    self.assertEqual(message["alerts"], [])
                 else:
                     store.accept(message)
                 if condition():
