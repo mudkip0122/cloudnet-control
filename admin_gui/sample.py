@@ -38,6 +38,8 @@ def build_sample(root):
         ("EXAM_TAB_MONITOR_STATUS", dict(status="monitoring", reason="extension_connected")),
         ("EXAM_CAMERA_STATUS", dict(status="on")),
         ("EXAM_TAB_CHANGED", dict(transition="left")),
+        ("EXAM_TAB_SITE_CHANGED", dict(domain="google.com")),
+        ("EXAM_TAB_SITE_CHANGED", dict(domain="youtube.com")),
         ("EXAM_TAB_CHANGED", dict(transition="returned")),
         ("EXAM_TAB_CHANGED", dict(transition="left")),
         ("EXAM_TAB_MONITOR_STATUS", dict(status="unavailable", reason="extension_disconnected")),

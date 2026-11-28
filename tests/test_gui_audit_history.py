@@ -50,6 +50,37 @@ class AuditHistoryClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 collect_audit_history(self.request, lambda: reply)
 
+    def test_exam_history_renders_site_records_separately_from_departures(self):
+        request = dict(self.request, kind="exam")
+        base = dict(type="EXAM_EVENT", version=1, pc_id="PC-03", exam_id="trial-1", timestamp=self.stamp)
+        events = [
+            dict(base, event_id="left", kind="EXAM_TAB_CHANGED", transition="left"),
+            dict(base, event_id="google", kind="EXAM_TAB_SITE_CHANGED", domain="google.com"),
+            dict(base, event_id="youtube", kind="EXAM_TAB_SITE_CHANGED", domain="youtube.com"),
+        ]
+        reply = dict(self.result, kind="exam", page=0, done=True,
+                     rows=[dict(event=event, received_at=self.stamp) for event in events])
+        records = collect_audit_history(request, lambda: reply)
+        root = tk.Tk()
+        root.withdraw()
+        dashboard = SimpleNamespace(root=root, host="localhost", port=0, context=None, token=None,
+                                    server_name=None, sample=True, devices={})
+        history = HistoryWindow(dashboard, None)
+        try:
+            history.kind = "exam"
+            history.render_audit(records)
+            details = [history.exam.item(item, "values")[3:5] for item in history.exam.get_children()]
+            self.assertEqual(details, [("이동 사이트", "youtube.com"), ("이동 사이트", "google.com"),
+                                       ("시험 탭 이탈", "사이트 미확인")])
+        finally:
+            history.close()
+            root.destroy()
+
+        for domain in ("https://google.com", "google.com/search", "127.0.0.1", None):
+            invalid = dict(reply, rows=[dict(event=dict(events[1], domain=domain), received_at=self.stamp)])
+            with self.subTest(domain=domain), self.assertRaises(ValueError):
+                collect_audit_history(request, lambda: invalid)
+
     def test_unsupported_server_only_receives_registration(self):
         with patch("admin_gui.history_query.connect", return_value=MagicMock()), \
                 patch("admin_gui.history_query.recv_message", return_value=dict(type="REGISTER_RESULT", ok=True)), \
