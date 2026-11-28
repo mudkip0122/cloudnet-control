@@ -77,23 +77,9 @@ class ExamWindow:
                 row=1, column=column, sticky="ew", padx=5, pady=(4, 0))
             self.inputs.append(value)
         self.buttons = []
-        actions = ttk.Frame(self.window, style="Card.TFrame", padding=(12, 6))
-        actions.pack(fill='x', padx=12, pady=8)
-        actions.columnconfigure(1, weight=1)
-        for row, pc_id in enumerate(('PC-01', 'PC-02', 'PC-03')):
-            ttk.Label(actions, text=pc_id, style="CardTitle.TLabel").grid(row=row, column=0, sticky='w', padx=(0, 8))
-            state = tk.StringVar(value='상태 미확인')
-            ttk.Label(actions, textvariable=state, style="Surface.TLabel").grid(row=row, column=1, sticky='w', padx=8)
-            controls = {'state': state}
-            for column, (action, title) in enumerate(
-                    (('on', '감독 시작'), ('off', '감독 종료'), ('status', '조회')), start=2):
-                button_style = {'on': 'Primary.TButton', 'off': 'Danger.TButton', 'status': 'TButton'}[action]
-                button = ttk.Button(actions, text=title, state='disabled', style=button_style,
-                                    command=lambda pc=pc_id, a=action: self.submit_for_pc(pc, a))
-                button.grid(row=row, column=column, padx=4, pady=2)
-                controls[action] = button
-                self.buttons.append(button)
-            self.pc_controls[pc_id] = controls
+        self.actions = ttk.Frame(self.window, style="Card.TFrame", padding=(12, 6))
+        self.actions.pack(fill='x', padx=12, pady=8)
+        self.actions.columnconfigure(1, weight=1)
         ttk.Label(self.window, textvariable=self.status, wraplength=520).pack(padx=12, pady=10)
         history_actions = ttk.Frame(self.window)
         history_actions.pack(fill='x', padx=12, pady=(4, 0))
@@ -109,12 +95,9 @@ class ExamWindow:
         video = ttk.Frame(timeline, style="Card.TFrame", padding=8)
         video.pack(side="right", fill="y", padx=(8, 0))
         ttk.Label(video, text="시험 영상", style="CardTitle.TLabel").pack(anchor="w")
-        picker = ttk.Combobox(video, textvariable=self.pc_choice, state="readonly", width=22)
-        picker.configure(values=tuple(sorted(set(self.pc_controls) | dashboard.devices.keys())))
-        if dashboard.sample:
-            picker.configure(values=tuple(sorted(dashboard.devices)))
-        picker.pack(fill="x", pady=(4, 5))
-        picker.bind("<<ComboboxSelected>>", lambda event: self.sync_devices())
+        self.pc_picker = ttk.Combobox(video, textvariable=self.pc_choice, state="readonly", width=22)
+        self.pc_picker.pack(fill="x", pady=(4, 5))
+        self.pc_picker.bind("<<ComboboxSelected>>", lambda event: self.sync_devices())
         viewport = ttk.Frame(video, style="Surface.TFrame", width=250, height=160)
         viewport.pack(fill="x", expand=True)
         viewport.pack_propagate(False)
@@ -166,6 +149,22 @@ class ExamWindow:
         ttk.Button(card, text="닫기", command=child.destroy).pack(side="bottom", anchor="e")
         child.bind("<Escape>", lambda event: child.destroy())
 
+    def add_pc_controls(self, pc_id):
+        row = len(self.pc_controls)
+        ttk.Label(self.actions, text=pc_id, style="CardTitle.TLabel").grid(row=row, column=0, sticky='w', padx=(0, 8))
+        state = tk.StringVar(value='상태 미확인')
+        ttk.Label(self.actions, textvariable=state, style="Surface.TLabel").grid(row=row, column=1, sticky='w', padx=8)
+        controls = {'state': state}
+        for column, (action, title) in enumerate(
+                (('on', '감독 시작'), ('off', '감독 종료'), ('status', '조회')), start=2):
+            button_style = {'on': 'Primary.TButton', 'off': 'Danger.TButton', 'status': 'TButton'}[action]
+            button = ttk.Button(self.actions, text=title, state='disabled', style=button_style,
+                                command=lambda pc=pc_id, a=action: self.submit_for_pc(pc, a))
+            button.grid(row=row, column=column, padx=4, pady=2)
+            controls[action] = button
+            self.buttons.append(button)
+        self.pc_controls[pc_id] = controls
+
     def device_ready(self, pc_id):
         device = self.dashboard.devices.get(pc_id)
         return bool(device and self.dashboard.connected and self.dashboard.context is not None
@@ -173,6 +172,13 @@ class ExamWindow:
                     and device_view(device, True, now=self.dashboard.sample_now)['state'] == '온라인')
 
     def sync_devices(self, preferred_id=None, force_selection=False, request_status=True):
+        pc_ids = sorted(self.dashboard.devices)
+        if not self.dashboard.sample:
+            pc_ids = sorted(set(pc_ids) | {'PC-01', 'PC-02', 'PC-03'})
+        for pc_id in pc_ids:
+            if pc_id not in self.pc_controls:
+                self.add_pc_controls(pc_id)
+        self.pc_picker.configure(values=pc_ids)
         # Monitor selection initializes this window; later monitor ticks must not
         # override the PC explicitly chosen inside the exam window.
         if force_selection and (preferred_id in self.pc_controls or self.dashboard.sample and preferred_id):

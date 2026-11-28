@@ -250,6 +250,29 @@ class WeekThreeTests(unittest.TestCase):
         self.refresh(False, 'synthetic disconnect')
         self.assertTrue(all(button.instate(['disabled']) for button in window.buttons))
 
+    def test_exam_adds_pc_registered_after_opening(self):
+        dashboard = self.dashboard
+        dashboard.context, dashboard.token = object(), 'synthetic'
+        with patch('admin_gui.exam_window.ProcessClient') as factory:
+            client = factory.return_value
+            client.worker.is_alive.return_value = False
+            client.results = queue.Queue()
+            dashboard.open_exam()
+        window = dashboard.exam_window
+        self.assertNotIn('PC-04', window.pc_controls)
+        initial = client.submit.call_args.args[0]
+        client.results.put((initial, dict(ok=True, code='EXAM_STATUS', exam_mode=mode(False))))
+        window.window.after_cancel(window.timer)
+        window.tick()
+
+        fourth = dict(self.devices[0], pc_id='PC-04', pc_name='Laptop')
+        self.refresh(True, [*self.devices, fourth])
+        self.assertIn('PC-04', window.pc_picker['values'])
+        window.inputs[0].set('laptop-trial')
+        window.pc_controls['PC-04']['on'].invoke()
+        request = client.submit.call_args.args[0]
+        self.assertEqual((request['target_id'], request['action']), ('PC-04', 'SET_EXAM_MODE'))
+
     def test_disconnect_hides_current_values_preserves_history_and_disables_controls(self):
         d = self.dashboard
         d.context, d.token = object(), 'synthetic'
