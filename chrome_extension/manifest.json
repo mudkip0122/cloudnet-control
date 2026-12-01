@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CloudNet Control 시험 탭",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "시험 탭 이탈·복귀를 감지하고, 권한을 허용하면 이동한 사이트의 도메인과 카메라를 사용합니다.",
   "permissions": ["nativeMessaging"],
   "optional_permissions": ["tabs"],
